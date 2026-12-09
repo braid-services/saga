@@ -1,0 +1,6 @@
+coverage.out
+go.work
+go.work.sum
+*.test
+.claude
+cover.out
