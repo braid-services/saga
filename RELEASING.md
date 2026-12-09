@@ -78,6 +78,6 @@ there. A release that was a mistake is retracted by the next one, with a
   and `braid.services/saga/postgres@vX.Y.Z`.
 - The site, braid-services/site, gives the release: `src/modules.ts`'s
   `release` for saga names the version, in place of its `prerelease` at
-  the first one, the docs module requires it, and its pages that say which
-  version is out (the Sagas page) say so. Pushing its main publishes
+  the first one, and the docs module requires it, so that the Sagas
+  page's programs build against it. Pushing its main publishes
   braid.services.

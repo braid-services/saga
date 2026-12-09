@@ -1,14 +1,11 @@
 // A module of its own, so saga itself depends on no database. It requires
 // no driver: its tests, with the drivers and the embedded PostgreSQL they
-// use, are the module in integration/. Until saga is tagged, it builds
-// against the saga beside it.
+// use, are the module in integration/.
 module braid.services/saga/postgres
 
 go 1.27.1
 
-replace braid.services/saga => ../
-
-require braid.services/saga v0.0.0
+require braid.services/saga v0.1.0
 
 require (
 	braid.services/proc v0.3.0 // indirect
