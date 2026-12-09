@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased: v0.1.0
+## v0.1.0 (2026-12-09)
 
 The first release of `braid.services/saga`: sagas for braid.services/proc.
 Durable workflows across services: each run is kept in a store, taken up
