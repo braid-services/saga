@@ -27,7 +27,7 @@ deleted; git keeps it.
 
 ## Status
 
-Drafted 2026-12-09. Q1 is settled before Phase 0, which is next.
+Drafted 2026-12-09. Q1 was settled the same day, as D10. Phase 0 is under way.
 
 ## Decisions
 
@@ -36,12 +36,13 @@ Drafted 2026-12-09. Q1 is settled before Phase 0, which is next.
 | D1 | Module `braid.services/saga`, package `saga` at its root. The repository is github.com/braid-services/saga, MIT, and braid.services serves the import path | The site's `src/modules.ts` lists the module, as a prerelease until v0.1.0, and `src/content/strands.ts` no longer does |
 | D2 | The design carries over. `Define`, `Do` with `Backoff`, `Attempts` and `Otherwise`, `Permanent`, `Accept`, `AcceptSignal`, `After`, `Version`, `Begin`, `Signal`, `Notify`, `Get`, `Wait`, `Resume` and `Sequence` stay. So do the `Store` interface, `Memory` and `sagatest.Store`. The engine is a process named `saga`, and it spawns a process for each run it claims, labelled `saga:<name>` and linked to it | grpcproc's README and its DESIGN section are Phase 1's checklist. Its 39 tests carry over as Phase 1's first, except the 4 of queries and controls (D5) |
 | D3 | The wire is fresh: `braid.saga.v1`, and the metadata keys are `braid-saga-key` and `braid-saga-fence`. Neither is compatible with grpcproc's | `CHANGES.md` says how to move from grpcproc's saga |
-| D4 | Dependencies: the standard library, braid.services/proc, protobuf and fsm (Q1); for the tests, proc's `proctest` | What saga needs of proc is changed there, not worked around here |
+| D4 | Dependencies: the standard library, braid.services/proc and protobuf (D10); for the tests, proc's `proctest` | What saga needs of proc is changed there, not worked around here |
 | D5 | No `Query` and no `Control`: proc has no `WithQuery`, as for groups (its D5). The engine's inspect map gives each saga it runs with its version, and how many runs it works on. `Get`, `List`, `Wait` and `Resume` are the Go API. `Config.InspectData` goes | A console sees counts and no runs. A console page of runs waits for a query path in proc or inspect, which is the console's to ask for |
 | D6 | Adapted to proc v0.3.0's ctx-first API: <br>• the effect's ctx carries the key and the fence through `proc.WithMetadata`, so every `Send` and `Call` made with it carries them <br>• `KeyOf(ctx)` reads them with `proc.MetadataFrom` in a participant's handler, where grpcproc's read a `Msg`'s metadata <br>• `Run.Process()` stays: the run's `*proc.Process[proto.Message]` is a `Caller` in v0.3.0 <br>• errors keep their names (`ErrNoRun`, `ErrEnded`, `ErrInboxFull`, `ErrLost`, `ErrFired`) | No proc change for these |
 | D7 | The PostgreSQL store is the nested module `braid.services/saga/postgres` in the same repository, tagged `postgres/vX.Y.Z`. Its tests are the nested module `postgres/integration`, with the drivers and the embedded PostgreSQL that `postgres` does not require. The site's Worker answers for every path under a module, so the nested path resolves | saga itself depends on no database. `RELEASING.md` tags both, `postgres` pinned to the saga it was tested with |
 | D8 | Verified on its own, as groups is: <br>• a test per behaviour, and `sagatest.Store` run against `Memory` and PostgreSQL <br>• a fuzz target over a `proctest` cluster with a store that fails, hangs and cuts engines off, run under `synctest`. Once the cluster settles it checks that every run ended or waits where its machine says, that no save under an older epoch landed, that each visit's effect ran at least once with one key, that no signal was lost or taken twice, and that each timer fired at most once <br>• `docs/INVARIANTS.md` with **Guards**, and the proc invariants it relies on under **Builds on** <br>• coverage at 100%, mutation testing in two passes, and bugs put back (`scripts/bugs.sh`) | No `spec/` unless Q4 says otherwise |
 | D9 | The first tags are v0.1.0 and `postgres/v0.1.0`, requiring proc v0.3.0 | Never tag a version not meant to exist, as the proxy keeps it |
+| D10 | saga has its own machine. What grpcproc's saga took from `github.com/floatdrop/fsm` is folded into the package, so a saga is declared with saga's API alone, and its API stays consistent with the rest of braid. That is states, typed events (`Define`, `Signal`, `Unit`), `Initial`, `From(...).On(...).To(...)`, `Stay`, and the edges the engine and inspection read. fsm's hooks are not folded in: `Do` is a state's effect | `Define` takes the machine's rules, not an `*fsm.Machine`, and `CHANGES.md` says how to move. Phase 1 designs the API; Q6 settles guards and actions |
 
 ## Open questions
 
@@ -50,11 +51,11 @@ settles it, and moves to the decisions once settled.
 
 | # | Question | Default | Settled in |
 |---|---|---|---|
-| Q1 | saga's API takes a `github.com/floatdrop/fsm` machine (`Define`, `Sequence`), and users write `fsm.MustNew`. Outside braid.services, gRPC and protobuf, only the adapters (etcd, otel) depend on another module. Keep fsm where it is, move it to `braid.services/fsm`, or fold the part saga uses into saga? Moving it after v0.1.0 breaks every user's import | Keep `github.com/floatdrop/fsm` v0.8.0 | Phase 0 |
 | Q2 | Should the lease and the epoch move off the run's record, into a `Store` part keyed by an opaque key (claim, renew, let go, fenced write)? The keyed-actors review in session braid-services-0f (2026-12-09, a sketch, not a decision) suggests it, so that keyed actors could reuse saga's fencing. The cost is in PostgreSQL: every change to a run is now one statement on its row, and a separate lease table makes `Save` a transaction | Keep the lease on the record. Keep the lease methods' arguments to the run's key, so a later move stays inside the stores | Phase 1 |
 | Q3 | Does v0.1.0 ship a helper for participants, which answers a repeated key with its earlier answer and refuses a lower fence? It needs a store of the participant's own | No: the README shows the pattern, as grpcproc's does | Phase 3 |
 | Q4 | Does the claim, renew, save and let-go protocol get a Quint model checked with TLC, as leader's election does? It would run as a CI job of its own: leader's TLC job takes 113 of its 150 minutes | No model in v0.1.0. The fuzz target and the bugs put back come first, and a model follows if a bug escapes them (groups' rule) | Phase 2 |
 | Q5 | Should a run's process register a node-local name, `saga/<name>/<id>`, so that inspect and a console can find live runs? | No: the label `saga:<name>` stays, and the run's id goes in its inspect map | Phase 1 |
+| Q6 | Are fsm's guards and transition actions folded in too? In a saga, an effect fires the event it chooses and `Accept` writes a signal's payload, which covers what guards and actions do | Leave them out | Phase 1 |
 
 Not in v0.1.0, as in grpcproc: stores in etcd and in a leader's
 checkpoint, steps that run side by side, and retention of finished runs.
@@ -67,8 +68,8 @@ checkpoint, steps that run side by side, and retention of finished runs.
    `postgres/integration/go.mod`, empty.
 3. `LICENSE` (MIT), groups' `.golangci.yml`, a README that points here.
 4. `CLAUDE.md`: groups' working rules, with D2's design and D8.
-5. CI: gofmt, vet, lint, tests of all three modules, `buf lint` and stale
-   generated code.
+5. CI: gofmt, vet, lint and tests of all three modules. `buf lint` and the
+   check for stale generated code join with the first proto, in Phase 1.
 6. braid.services serves `braid.services/saga` (D1).
 
 Done when CI runs on the empty modules, and
@@ -78,6 +79,8 @@ module outside the repository.
 ## Phase 1: the port
 
 - The wire, `braid.saga.v1` (D3, D5).
+- The machine (D10): its API designed, then grpcproc's uses of fsm moved
+  onto it. Q6 settled.
 - The package, adapted (D6): definitions, the engine, runs, signals,
   timers, versions, `Sequence`, `Memory`, `sagatest.Store`, and the inspect
   map.
