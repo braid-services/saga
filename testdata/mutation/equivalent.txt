@@ -1,0 +1,37 @@
+# Mutants of the package that scripts/mutate.sh reports as living and that
+# are equivalent: nothing observable changes, or only which of the errors
+# the package's contract allows comes back. One a line, "key  why it is
+# equivalent", the key as the script prints it: the first 16 hex digits of
+# the SHA-1 of the file's name, the lines the mutant changes with two lines
+# around them, and the lines that replace them, with no line numbers. A
+# mutant whose hash an earlier one in the same file has, in line order,
+# gets "-n" appended, n counting from 2. An edit to those lines makes a new
+# key, and the survivor is judged again. The script never removes a defer
+# or go statement, a :=, a send or a return, or a statement directly in a
+# select case, but it empties a whole branch, those included. gremlins'
+# equivalent mutants are marked on their line instead: //nomutant:<type>
+# <reason>.
+
+
+# A definition that recorded an error is refused by Start, so what Do,
+# After and Accept record after one is never run.
+d174b287d62b6c71  define.go Do: a state the machine lacks, or that ends a run: the error is recorded, and Start refuses the definition
+2d8c96c550c8e88d  define.go After: a timer for such a state, or of an event no transition takes: likewise
+c257bea19c96eddd  define.go Accept: an event no transition takes: likewise
+
+# Moments no test holds open.
+fa0095051d899db5  engine.go loop: Start stores the same PID as Spawn returns; the loop's store covers only the moment before, when no run is at work yet
+1c202ddceaaf88a3  engine.go claim: a stop between the loop's receive and its claim: the claim's runs are let go as SpawnMonitor fails
+
+# What a done func frees: nothing reads the context after it.
+14e0b2ca3e3e4ef2  engine.go outlive: done's cancel ends a ctx nothing reads after done
+5ce7dacfc2530ae6  engine.go outlive: done's grace.Stop: the grace timer, left, cancels a ctx nothing reads after done
+d142de667ed4ef80  engine.go outlive: done's stop: the AfterFunc, left, resets a grace timer whose cancel changes nothing after done
+a1becd06080db810  engine.go work: the renewal's done ends rctx, which nothing reads after the renewal and its deadline ends anyway
+
+# The end of a run's work.
+53161b3840d372cc  engine.go work: a renewal cut short by the end of the work: without the return, the renewer's select returns, its ctx ended
+f8f8fcc190c4a29d  engine.go work: the work ends unreleased only when told to exit, or lost; a run released has no owner, and Renew of it is ErrLost
+
+# Release: a wake the loop drops.
+82e501aeda8f6825  engine.go release: a wake past the tick: the loop keeps only a wake before its tick

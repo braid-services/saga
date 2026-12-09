@@ -31,7 +31,15 @@ Drafted 2026-12-09. Q1 was settled the same day, as D10, and Q6 as D11.
 Phase 0 is done: CI runs on the three empty modules, and
 `GOPROXY=direct go list -m` resolves `braid.services/saga` and
 `braid.services/saga/postgres` from outside the repository. Phase 1 is
-under way.
+done: the port, read claim by claim against grpcproc's docs, with Q2 and
+Q5 settled as D12 and D13. Phase 2 is done but for the night of fuzzing
+and the mutation passes in CI: `FuzzEngines`, `scripts/bugs.sh` with
+twenty-six bugs, each caught, `docs/INVARIANTS.md` with twelve
+invariants, and the nightly and mutation workflows; gremlins leaves no
+survivor, and go-mutesting none but those `testdata/mutation` explains.
+Q4 is settled as D14. Phase 3 is done, Q3 settled as D15, with the
+site's page on a branch until the tag. Phase 4: `RELEASING.md` and the
+notes are written.
 
 ## Decisions
 
@@ -39,27 +47,26 @@ under way.
 |---|---|---|
 | D1 | Module `braid.services/saga`, package `saga` at its root. The repository is github.com/braid-services/saga, MIT, and braid.services serves the import path | The site's `src/modules.ts` lists the module, as a prerelease until v0.1.0, and `src/content/strands.ts` no longer does |
 | D2 | The design carries over. `Define`, `Do` with `Backoff`, `Attempts` and `Otherwise`, `Permanent`, `Accept`, `AcceptSignal`, `After`, `Version`, `Begin`, `Signal`, `Notify`, `Get`, `Wait`, `Resume` and `Sequence` stay. So do the `Store` interface, `Memory` and `sagatest.Store`. The engine is a process named `saga`, and it spawns a process for each run it claims, labelled `saga:<name>` and linked to it | grpcproc's README and its DESIGN section are Phase 1's checklist. Its 39 tests carry over as Phase 1's first, except the 4 of queries and controls (D5) |
-| D3 | saga has no wire of its own. grpcproc's `grpcproc.saga.v1` held only the Inspector's queries and controls, which D5 drops. What travels is the metadata keys `braid-saga-key` and `braid-saga-fence`. The engine takes protobuf's well-known types: `Empty` to claim at once, `Timestamp` to claim at a time | No proto and no buf. A wire comes with a query path (D5) |
+| D3 | saga has no wire of its own. grpcproc's `grpcproc.saga.v1` held only the Inspector's queries and controls, which D5 drops. What travels is the metadata keys `braid-saga-key` and `braid-saga-fence`, and `postgres`'s advisory lock, named for `braid.services/saga/postgres`. The engine takes protobuf's well-known types: `Empty` to claim at once, `Timestamp` to claim at a time | No proto and no buf. A wire comes with a query path (D5) |
 | D4 | Dependencies: the standard library, braid.services/proc and protobuf (D10); for the tests, proc's `proctest` | What saga needs of proc is changed there, not worked around here |
-| D5 | No `Query` and no `Control`: proc has no `WithQuery`, as for groups (its D5). The engine's inspect map gives each saga it runs with its version, and how many runs it works on. `Get`, `List`, `Wait` and `Resume` are the Go API. `Config.InspectData` goes | A console sees counts and no runs. A console page of runs waits for a query path in proc or inspect, which is the console's to ask for |
+| D5 | No `Query` and no `Control`: proc has no `WithQuery`, as for groups (its D5). The engine's inspect map gives each saga it runs with its version, how many runs it works on, and each of them by id with its process (D13). `Get`, `List`, `Wait` and `Resume` are the Go API. `Config.InspectData` goes | A console sees the runs at work on each node, and no run's data. A console page of runs waits for a query path in proc or inspect, which is the console's to ask for |
 | D6 | Adapted to proc v0.3.0's ctx-first API: <br>• the effect's ctx carries the key and the fence through `proc.WithMetadata`, so every `Send` and `Call` made with it carries them <br>• `KeyOf(ctx)` reads them with `proc.MetadataFrom` in a participant's handler, where grpcproc's read a `Msg`'s metadata <br>• `Run.Process()` stays: the run's `*proc.Process[proto.Message]` is a `Caller` in v0.3.0 <br>• errors keep their names (`ErrNoRun`, `ErrEnded`, `ErrInboxFull`, `ErrLost`, `ErrFired`) | No proc change for these |
 | D7 | The PostgreSQL store is the nested module `braid.services/saga/postgres` in the same repository, tagged `postgres/vX.Y.Z`. Its tests are the nested module `postgres/integration`, with the drivers and the embedded PostgreSQL that `postgres` does not require. The site's Worker answers for every path under a module, so the nested path resolves | saga itself depends on no database. `RELEASING.md` tags both, `postgres` pinned to the saga it was tested with |
 | D8 | Verified on its own, as groups is: <br>• a test per behaviour, and `sagatest.Store` run against `Memory` and PostgreSQL <br>• a fuzz target over a `proctest` cluster with a store that fails, hangs and cuts engines off, run under `synctest`. Once the cluster settles it checks that every run ended or waits where its machine says, that no save under an older epoch landed, that each visit's effect ran at least once with one key, that no signal was lost or taken twice, and that each timer fired at most once <br>• `docs/INVARIANTS.md` with **Guards**, and the proc invariants it relies on under **Builds on** <br>• coverage at 100%, mutation testing in two passes, and bugs put back (`scripts/bugs.sh`) | No `spec/` unless Q4 says otherwise |
 | D9 | The first tags are v0.1.0 and `postgres/v0.1.0`, requiring proc v0.3.0 | Never tag a version not meant to exist, as the proxy keeps it |
-| D10 | saga has its own machine. What grpcproc's saga took from `github.com/floatdrop/fsm` is folded into the package, so a saga is declared with saga's API alone, and its API stays consistent with the rest of braid. That is states, typed events (`Define`, `Signal`, `Unit`), `Initial`, `From(...).On(...).To(...)`, `Stay`, and the edges the engine and inspection read. fsm's hooks are not folded in: `Do` is a state's effect | `Define` takes the machine's rules, not an `*fsm.Machine`, and `CHANGES.md` says how to move. Phase 1 designs the API; Q6 settles guards and actions |
-| D11 | No guards and no transition actions (Q6): a transition is a lookup of a state and an event. An effect fires the event it chooses, and `Accept` writes a signal's payload. So `Run.Fire(ev)` takes no ctx and no argument. An event's type parameter is the payload a signal of it carries, `Unit` for none (`NewEvent[P](name)`). Taking a signal or a timer fails only by a panic in `Accept`'s function | grpcproc's `TestASignalWhoseActionFails` and `TestAFailingSignalHoldsThoseBehindIt` go, with the guards in `TestPanicsAndErrorsOutsideAnEffect` and `TestInternalTransitions`: what they checked has no cause left |
+| D10 | saga has its own machine. What grpcproc's saga took from `github.com/floatdrop/fsm` is folded into the package, so a saga is declared with saga's API alone, and its API stays consistent with the rest of braid. That is states, typed events (`NewEvent`, `Unit`), `Initial`, `From(...).On(...).To(...)`, `Stay`, and fsm's checks of a machine: one Initial state, with a way out, every state reached from it, one transition from a state on an event. Events are told apart by name, and `Sequence`'s are its own, which `NewEvent` cannot make, as fsm told its declarations apart. fsm's hooks and drawing are not folded in: `Do` is a state's effect | `Define` takes the machine's rules, not an `*fsm.Machine`, and `CHANGES.md` says how to move |
+| D11 | No guards and no transition actions (Q6): a transition is a lookup of a state and an event. An effect fires the event it chooses, and `Accept` writes a signal's payload. So `Run.Fire(ev)` takes no ctx and no argument. An event's type parameter is the payload a signal of it carries, `Unit` for none (`NewEvent[P](name)`). Taking a signal or a timer fails only by a panic in `Accept`'s function | grpcproc's `TestASignalWhoseActionFails`, `TestAFailingSignalHoldsThoseBehindIt` and `TestPanicsAndErrorsOutsideAnEffect` go, and the guard in `TestInternalTransitions`: what they checked has no cause left. The panicking apply of the third is `TestASignalWhoseApplyPanics` |
+| D12 | The lease and the epoch stay on the run's record (Q2). Every change to a run stays one statement on its row in PostgreSQL. `Renew` takes the run's saga, id and epoch, so a later move of the lease to a part of its own stays inside the stores | Keyed actors take their fencing from proc or a module of their own, not from saga's `Store` |
+| D13 | A run's process registers no name (Q5): it keeps the label `saga:<name>`, and its engine's inspect map has an entry `run <name>/<id>` for each run at work, with its process. The run's process has no inspect map: it does not call `Receive` while it works, and proc answers an inspect from there | The Inspector finds a live run from its node's engine |
+| D14 | No model of the protocol in v0.1.0 (Q4): `FuzzEngines`, with a way to the store that fails, hangs or delivers late, and the bugs put back come first. A model follows if a bug put back escapes them, as groups' rule has it | No `spec/` and no TLC job |
+| D15 | No helper for participants in v0.1.0 (Q3): it would need a store of the participant's own, and what it keeps by is the key and what was asked, which only the participant knows. The README shows the pattern, with `KeyOf` | The README's "An effect runs at least once" is the participant's guide |
 
 ## Open questions
 
 A question goes here with its default until decided and the phase that
 settles it, and moves to the decisions once settled.
 
-| # | Question | Default | Settled in |
-|---|---|---|---|
-| Q2 | Should the lease and the epoch move off the run's record, into a `Store` part keyed by an opaque key (claim, renew, let go, fenced write)? The keyed-actors review in session braid-services-0f (2026-12-09, a sketch, not a decision) suggests it, so that keyed actors could reuse saga's fencing. The cost is in PostgreSQL: every change to a run is now one statement on its row, and a separate lease table makes `Save` a transaction | Keep the lease on the record. Keep the lease methods' arguments to the run's key, so a later move stays inside the stores | Phase 1 |
-| Q3 | Does v0.1.0 ship a helper for participants, which answers a repeated key with its earlier answer and refuses a lower fence? It needs a store of the participant's own | No: the README shows the pattern, as grpcproc's does | Phase 3 |
-| Q4 | Does the claim, renew, save and let-go protocol get a Quint model checked with TLC, as leader's election does? It would run as a CI job of its own: leader's TLC job takes 113 of its 150 minutes | No model in v0.1.0. The fuzz target and the bugs put back come first, and a model follows if a bug escapes them (groups' rule) | Phase 2 |
-| Q5 | Should a run's process register a node-local name, `saga/<name>/<id>`, so that inspect and a console can find live runs? | No: the label `saga:<name>` stays, and the run's id goes in its inspect map | Phase 1 |
+None is open: Q1 to Q6 are D10, D12, D15, D14, D13 and D11.
 
 Not in v0.1.0, as in grpcproc: stores in etcd and in a leader's
 checkpoint, steps that run side by side, and retention of finished runs.
@@ -112,14 +119,20 @@ bug back in turn, and a test or the fuzzer must find it:
 - `keptPastLease`: the effect's ctx outlives the lease once renewals fail;
 - `letGoUnseen`: a run let go with a signal unseen is not due;
 - `earlyDropped`: a signal that comes before its state is dropped;
-- `timerTwice`: a timer the machine refused fires again;
+- `timerTwice`: a timer taken by an internal transition enters the state
+  again, and fires again;
 - `keyPerAttempt`: `Run.Key` changes between attempts of one visit;
 - `olderClaims`: an engine claims a run a newer version has touched;
 - `failedSaved`: what a failing effect wrote to `Run.Data` is saved;
 - `undoSkipsFailed`: `Sequence` does not undo the step that failed.
 
+And one for each fix of Phase 1 and each promise the fuzzer checks:
+`signalBeforeEffect`, `olderWorks`, `wakeClaimsAtOnce`,
+`fullWaitsForTick`, `forgedDone`, `unreachableTaken`, `backoffOverflow`
+and `inspectNoRuns`.
+
 `docs/INVARIANTS.md` and `scripts/invariants.sh`; mutation testing weekly.
-Q4 settled.
+Q4 settled (D14).
 
 Done when the fuzzer runs a night clean, every bug is caught, and
 neither mutation pass leaves a survivor unexplained.

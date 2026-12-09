@@ -1,0 +1,90 @@
+name: Mutation
+
+# Whether the tests notice a change to the code, in two passes over the
+# package; each fails on a mutant the tests survive that is
+# not marked equivalent. gremlins flips arithmetic and comparison operators
+# and ++/--, and drops a unary minus. go-mutesting, through
+# scripts/mutate.sh, turns into a no-op an assignment (not a :=), a call or
+# other expression statement, or a ++ or --; empties the body of an if, else
+# or switch case; replaces an operand of && with true or of || with false;
+# and falsifies a for loop's comparison, swaps break and continue, or puts a
+# break first in a range loop. Neither pass removes a defer or go statement,
+# a :=, a send or a return, or a statement directly in a select case. Too
+# slow for every push.
+on:
+  schedule:
+    - cron: "41 5 * * 6"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gremlins:
+    name: gremlins
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27"
+      # Each mutant's timeout is five times gremlins' first, timed run of the
+      # tests, which is to time the tests and not their build.
+      - name: Build the tests
+        run: go test -count=1 -cover -run '^$' .
+      # Exits 10 on a survivor whose line has no //nomutant:<type> <reason>.
+      # The root package alone: '/' excludes the generated code's files.
+      # Below the job's timeout, so that a run that hangs keeps its log. Each
+      # process gets at most 3 GiB, one worker per CPU: a mutant whose loop
+      # never ends, appending, fails its tests out of memory instead of
+      # taking the runner's.
+      - name: Flip operators
+        timeout-minutes: 30
+        run: |
+          ulimit -v 3145728
+          go run github.com/go-gremlins/gremlins/cmd/gremlins@v0.7.0 unleash \
+            --exclude-files / --timeout-min 60s \
+            --threshold-efficacy 100 --output mutation.json .
+      - name: Print the survivors
+        if: failure()
+        run: >-
+          jq -r '.files[] | .file_name as $f | .mutations[]
+          | select(.status == "LIVED") | "\($f):\(.line):\(.column) \(.type)"'
+          mutation.json | sort -V
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: gremlins
+          path: mutation.json
+
+  go-mutesting:
+    name: go-mutesting
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27"
+      - name: Install go-mutesting
+        run: go install github.com/avito-tech/go-mutesting/cmd/go-mutesting@v0.0.0-20261002081621-9ce5f731e321
+      # Prints each survivor not in testdata/mutation/equivalent.txt with its
+      # diff, and exits 1 if there is one.
+      - name: Remove statements and branches
+        env:
+          ALLOW: testdata/mutation/equivalent.txt
+        run: scripts/mutate.sh . "$RUNNER_TEMP/mutation"
+      # results, summary, diffs/<key>.diff, and the logs and per-worker
+      # results of a run cut short; not the mutants, the copies of the tree or
+      # the build caches.
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: go-mutesting
+          path: |
+            ${{ runner.temp }}/mutation
+            !${{ runner.temp }}/mutation/mutants/**
+            !${{ runner.temp }}/mutation/work/src/**
+            !${{ runner.temp }}/mutation/work/tree*/**
+            !${{ runner.temp }}/mutation/work/cache*/**

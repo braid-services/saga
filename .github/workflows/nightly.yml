@@ -1,0 +1,79 @@
+name: Nightly
+
+# What is too slow for every push: the tests many times over under the race
+# detector, on 1 to 8 CPUs; FuzzEngines for longer than its seeds and its
+# tracked corpus, which CI replays; and FuzzEngines finding each bug of
+# scripts/bugs.sh the fuzzer is to find, put back (scripts/bugs.sh fuzz),
+# each in a job of its own.
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  stress:
+    name: stress
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27"
+      - name: Test, 25 times on each of 1, 2, 4 and 8 CPUs
+        run: go test -race -count=25 -cpu=1,2,4,8 -timeout=80m ./...
+
+  fuzz:
+    name: fuzz
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27"
+      - name: Fuzz for 45 minutes
+        run: go test -run '^$' -fuzz '^FuzzEngines$' -fuzztime 45m .
+      # The input that failed, which the fuzzer wrote under testdata/fuzz, to
+      # add there, where every CI run replays it.
+      - name: Print the failing input
+        if: failure()
+        run: git ls-files --others --exclude-standard testdata/fuzz | while IFS= read -r f; do echo "$f"; cat "$f"; echo; done
+
+  bugs:
+    name: the bugs to put back
+    runs-on: ubuntu-latest
+    outputs:
+      bugs: ${{ steps.list.outputs.bugs }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: list
+        run: |
+          set -o pipefail
+          bugs=$(scripts/bugs.sh list fuzz | jq -Rnc '[inputs]')
+          [ "$bugs" != '[]' ]
+          echo "bugs=$bugs" >>"$GITHUB_OUTPUT"
+
+  # A job per bug, as one the corpus replayed does not find may take the
+  # fuzzer most of its 45 minutes.
+  bug:
+    name: ${{ matrix.bug }} is caught
+    needs: bugs
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        bug: ${{ fromJSON(needs.bugs.outputs.bugs) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27"
+      - name: Put back, then the corpus replayed and the fuzzer for up to 45 minutes
+        env:
+          BUGS: ${{ matrix.bug }}
+        run: scripts/bugs.sh fuzz 45m

@@ -1,0 +1,130 @@
+# Changes
+
+## Unreleased: v0.1.0
+
+The first release of `braid.services/saga`: sagas for braid.services/proc.
+Durable workflows across services: each run is kept in a store, taken up
+by another node when its node is lost, and the steps done are undone when
+a later one fails. `braid.services/saga/postgres` keeps the runs in
+PostgreSQL.
+
+It is pre-1.0: a minor release may break the API, and its notes say how to
+move. It requires proc v0.3.0.
+
+```sh
+go get braid.services/saga@v0.1.0
+go get braid.services/saga/postgres@v0.1.0
+```
+
+### Moving from floatdrop/grpcproc v0.17.0
+
+The package is `github.com/floatdrop/grpcproc/saga` at v0.17.0, ported, and
+`github.com/floatdrop/grpcproc/saga/postgres` with it. To move:
+
+- Import `braid.services/saga` for `github.com/floatdrop/grpcproc/saga`,
+  `braid.services/saga/sagatest` for its `sagatest`, and
+  `braid.services/saga/postgres` for its `postgres`. `Start` takes a
+  `*proc.Node`, and `Run.Process` returns a `*proc.Process`.
+- Declare the machine with saga, not `github.com/floatdrop/fsm`. `Define`
+  takes the rules themselves, not a machine:
+
+  ```go
+  // grpcproc
+  var reserved = fsm.Signal("reserved")
+  var paid = fsm.Define[*paymentsv1.Paid]("paid")
+  orders := saga.Define[*ordersv1.Order]("order", fsm.MustNew("order",
+      fsm.Initial(Reserving),
+      fsm.From(Reserving).On(reserved).To(Charging),
+  ))
+
+  // braid
+  var reserved = saga.NewEvent[saga.Unit]("reserved")
+  var paid = saga.NewEvent[*paymentsv1.Paid]("paid")
+  orders := saga.Define[*ordersv1.Order]("order",
+      saga.Initial(Reserving),
+      saga.From(Reserving).On(reserved).To(Charging),
+  )
+  ```
+
+  `Initial`, `From`, `On`, `To` and `Stay` are as fsm's. Guards,
+  transition actions, hooks and groups of states are gone: an effect fires
+  the event it chooses, and `Accept` writes a signal's payload. A state
+  with no transition out but internal ones still ends a run.
+- `Run.Fire(ctx, ev, arg)` is `Run.Fire(ev)`: with no actions, nothing
+  takes the argument. `Otherwise` and `After` take an event of any payload
+  type.
+- `Start` refuses what `fsm.New` refused: no `Initial` state, or two, or
+  one given twice; an `Initial` state with no transition out; a state no
+  transition reaches; and two transitions from one state on one event.
+  It also refuses one event name with two payload types, an event with no
+  name, and an event that `Accept`, `After` or `Otherwise` names but no
+  transition takes. `Signal` and `Notify` refuse an event whose payload
+  type is not the one `Accept` took.
+- Two events of one name are one event: `NewEvent` makes no declaration
+  of its own, as fsm's `Define` did. `Sequence`'s events are its own, so a
+  `Sequence` takes no `Accept`, `After` or `Otherwise` of an event named
+  `done` or `failed`, and a step that fires one fails for good.
+- `KeyOf` takes the `context.Context` of the message, from proc's
+  `Msg.Context` or a handler's ctx, where grpcproc's took a message's
+  metadata. The metadata keys are `braid-saga-key` and
+  `braid-saga-fence`, not `grpcproc-saga-key` and `grpcproc-saga-fence`:
+  move a participant that reads them by name with its sagas.
+- There is no `Query` and no `Control`, as proc has no `WithQuery`, so
+  there is no proto and no `Config.InspectData`. An engine's inspect map,
+  which the Inspector's `GetProcess` serves, gives each saga it runs with
+  its version (`saga <name>`), how many runs it works on (`working`), and
+  each of them with its process (`run <name>/<id>`). `Get`, `Wait`,
+  `Resume` and `Store.List` are the Go API for runs. An engine answers any
+  call with an error.
+- `postgres`'s advisory lock is named for `braid.services/saga/postgres`.
+  A table that grpcproc's store made is read as it is, but a program on
+  grpcproc's store and one on this one migrate under different locks: move
+  them at once.
+
+### Fixed
+
+What the port fixed of grpcproc's saga.
+
+- A `Backoff` whose `hi` is past 2^62 ns, `math.MaxInt64` say, as no cap,
+  doubled its wait past what a `Duration` holds, after some 34 failures
+  from a `lo` of a second: the wait went negative, and the effect was
+  tried again at once on every pass. Now it stops doubling at `hi`.
+  `TestBackoffDoublesUpToHi`.
+- An engine told that a run it let go is due within the tick asked the
+  store at once, as well as at that time, and asked again whenever a run's
+  work ended. With a store whose clock ran ahead of the engine's, a run
+  due by the store's clock only was claimed and let go over and over, with
+  no pause, until the engine's clock caught up. Now the engine asks at the
+  tick, at the soonest wake by its own clock, when nudged, and when a run's
+  work ends while it is full. `TestAnEngineClaimsWhenARunIsDue`.
+- `KeyOf`'s doc said ok is false for a message no effect sent, but proc
+  passes a message's metadata on to what its handler sends: a
+  participant's own participants see the key too. The doc says so, and
+  that the key names a visit, so a participant keeps what it did by the
+  key and what it was asked. `TestTheKeyGoesOnWithAParticipantsSends`.
+- `Run.Key` joined the saga's name, the run's id and the state with `/`
+  as they were, so two visits could share a key: run `a/b` in state `c`
+  and run `a` in a state that prints as `b/c`, say, and a participant
+  answered one with what it had done for the other. Now each part's `%`
+  and `/` are escaped as `%25` and `%2F`; a key of parts with neither is
+  as it was. `TestAKeyTellsVisitsApart`.
+- A second `Fire` from one effect returned `ErrFired`, which is not
+  `Permanent`, so an effect that returned it was tried again, and fired
+  twice again, for ever. Now `Fire` returns it as a `Permanent` error.
+  `TestFire`.
+- A state that printed as text PostgreSQL does not keep, with a NUL or not
+  UTF-8, failed every save of a run that entered it, while the engine kept
+  its lease: the run was held, neither moved on nor `Stuck`, for ever. Now
+  `Start` refuses such a state, saga name or event name, and `Begin` such
+  an id, so the memory store and PostgreSQL keep the same runs.
+  `TestStartRefuses`.
+- `Begin` wrote a run of a definition its engine was not started with, one
+  `Start` might have refused, which no engine claimed. Now `Begin`,
+  `Signal`, `Notify`, `Resume`, `Get` and `Wait` refuse an engine not
+  started with the definition, with `ErrNotStarted`.
+  `TestAnEngineRunsOnlyItsSagas`.
+- An effect that returned `Permanent(nil)`, or an error whose `Error`
+  panics, a nil pointer of an error type say, crashed its run's process,
+  once a lease, for ever: the run was neither moved on nor `Stuck`. Now
+  `Permanent(nil)` is nil, and an `Error` that panics is a panic of the
+  effect, tried again like one. `TestErrorsThatAreNot`.

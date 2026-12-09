@@ -16,12 +16,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # cover: the packages whose statements every one must run.
           - name: saga
             dir: .
+            cover: braid.services/saga
           - name: postgres
             dir: postgres
           - name: integration
             dir: postgres/integration
+            cover: braid.services/saga/postgres
     defaults:
       run:
         working-directory: ${{ matrix.dir }}
@@ -40,5 +43,19 @@ jobs:
         with:
           version: v2.15.0
           working-directory: ${{ matrix.dir }}
+      # Each invariant of docs/INVARIANTS.md has a test that guards it.
+      - name: Invariants
+        if: matrix.name == 'saga'
+        run: scripts/invariants.sh
       - name: Test
         run: go test -race -count=1 ./...
+      - name: Coverage
+        if: matrix.cover != ''
+        run: |
+          go test -count=1 -coverpkg=${{ matrix.cover }} -coverprofile="$RUNNER_TEMP/cover.out" ./...
+          uncovered=$(awk 'NR > 1 && $2 > 0 { runs[$1] += $NF } END { for (b in runs) if (runs[b] == 0) print b }' "$RUNNER_TEMP/cover.out" | sort)
+          [ -z "$uncovered" ] || { echo "statements no test runs:"; echo "$uncovered"; exit 1; }
+      # Each bug of the list put back fails a test.
+      - name: Bugs
+        if: matrix.name == 'saga'
+        run: scripts/bugs.sh

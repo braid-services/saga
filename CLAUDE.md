@@ -10,8 +10,9 @@ Engines on every node that share the store claim the runs that are due.
 `postgres/integration` is its tests, a module of its own.
 
 It is ported from floatdrop/grpcproc v0.17.0's saga package; grpcproc is
-frozen: nothing is fixed there. [PLAN.md](PLAN.md) says what comes and in
-what order, until v0.1.0.
+frozen: nothing is fixed there. [docs/DESIGN.md](docs/DESIGN.md) says why
+each part is as it is, and [RELEASING.md](RELEASING.md) how a release is
+made.
 
 ## Working rules
 
@@ -28,12 +29,14 @@ what order, until v0.1.0.
   resumes are written beside the state, by anyone.
 - **saga's API is saga's own.** A saga is declared with this package
   alone: the machine, its states and its events are saga's, not an outside
-  module's (PLAN.md D10).
+  module's (DESIGN.md, "The machine is saga's own").
 - **Every promise is checked from outside.** What the package promises
   shows in the records a store holds and in what effects and participants
   see, so each promise has a test, and the fuzzer's checker checks it on
   every run. A store's promises are `sagatest.Store`, which every store
   passes. One that rests on proc names the proc invariant it builds on.
+  There is no model: a model comes if a bug put back escapes the fuzzer
+  (DESIGN.md, "Checked from outside").
 - **Target modern Go.** Invoke the `modern-go-guidelines:use-modern-go` skill
   before writing Go here, and follow it: prefer `slices`, `maps`, `cmp`,
   range-over-func, and the rest of what Go 1.27 offers over legacy patterns.
@@ -57,14 +60,15 @@ what order, until v0.1.0.
 - **Before 1.0, prefer the cleaner API and the cleaner wire.** A minor
   release may break either; the release notes say how to move.
 - **Before pushing:** fetch `origin/main` and rebase on it, then run the
-  gate.- **Dependencies are the standard library, braid.services/proc and
+  gate.
+- **Dependencies are the standard library, braid.services/proc and
   protobuf**; for the tests, proc's `proctest`. `postgres` adds
   `database/sql` and no driver; `postgres/integration` holds the drivers
   and the embedded PostgreSQL. What saga needs of proc is changed there, in
   github.com/braid-services/proc, not worked around here.
-- **Names on the wire say `braid`, names seen from Go say `saga`:** the
-  proto package `braid.saga.v1`; the metadata keys `braid-saga-key` and
-  `braid-saga-fence`; error prefixes `saga: `.
+- **Names that travel say `braid`, names seen from Go say `saga`:** the
+  metadata keys `braid-saga-key` and `braid-saga-fence`; error prefixes
+  `saga: `. saga has no proto (DESIGN.md, "No wire of its own").
 
 ## Commands
 
@@ -80,11 +84,28 @@ test -z "$(gofmt -l .)"                              # formatting gate
 The gate, as CI runs it, in each module. Run it before committing:
 
 ```sh
-for d in . postgres postgres/integration; do
+scripts/invariants.sh && for d in . postgres postgres/integration; do
   (cd $d && test -z "$(gofmt -l .)" && go vet ./... && golangci-lint run ./... \
     && go test -race -count=1 ./...) || break
 done
 ```
+
+CI also checks, and so does a change that touches them before it is
+committed: coverage at 100%, of `saga` by the root module's tests and of
+`postgres` by `integration`'s, which prints nothing when no statement is
+left unrun; and that each bug of `scripts/bugs.sh`, put back, fails a
+test:
+
+```sh
+go test -count=1 -coverpkg=braid.services/saga -coverprofile=cover.out ./... >/dev/null \
+  && awk 'NR > 1 && $2 > 0 { runs[$1] += $NF } END { for (b in runs) if (runs[b] == 0) print b }' cover.out
+scripts/bugs.sh
+```
+
+The nightly runs the suite many times over, `FuzzEngines` for 45 minutes,
+and `scripts/bugs.sh fuzz` for each bug the fuzzer is to find; the weekly
+mutation passes report each survivor not marked equivalent
+(`testdata/mutation/equivalent.txt`, or `//nomutant:` on its line).
 
 To work on saga with proc, a `go.work` (ignored by git) in this directory
 with `use . ./postgres ./postgres/integration ../proc` builds against the
