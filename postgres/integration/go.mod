@@ -10,7 +10,7 @@ replace (
 )
 
 require (
-	braid.services/proc v0.3.0
+	braid.services/proc v0.4.1
 	braid.services/saga v0.1.0
 	braid.services/saga/postgres v0.0.0
 	github.com/fergusstrange/embedded-postgres v1.34.0
