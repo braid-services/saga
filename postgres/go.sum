@@ -1,7 +1,7 @@
-braid.services/proc v0.3.0 h1:NQFDMhTKBmTC33Mz7071k0aqIZHn6TCeVN0VeX4tZNE=
-braid.services/proc v0.3.0/go.mod h1:obPxtAm5dQwC0JWLKAbhBnnK0596ed+XrTBn/NrRjhs=
-braid.services/saga v0.1.0 h1:RIa1N28XuvON5FdMiV1GcVGVBF1vb+T7V9VBEKzb4zE=
-braid.services/saga v0.1.0/go.mod h1:EIGLpLmOcQvE7lxVcpne4eqUAWLKXdoG6HU4O46sapM=
+braid.services/proc v0.4.1 h1:SOGr9j/N/tKnEBcydKpu92GpxXRTmRZNpXKHgZ/Ykkk=
+braid.services/proc v0.4.1/go.mod h1:obPxtAm5dQwC0JWLKAbhBnnK0596ed+XrTBn/NrRjhs=
+braid.services/saga v0.4.0 h1:OJE2j7r9mBU8Zpuijds6Vb4XirHLczRqZEtAnjvcyEo=
+braid.services/saga v0.4.0/go.mod h1:9cjEbdRiqM3jLnM7S0HKU7I0sRQOaot2kihbFvRdhYI=
 github.com/golang/protobuf v1.5.4 h1:i7eJL8qZTpSEXOPTxNKhASYpMn+8e5Q6AdndVa1dWek=
 github.com/golang/protobuf v1.5.4/go.mod h1:lnTiLA8Wa4RWRcIUkrtSVa5nRhsEGBg48fD6rSs7xps=
 github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
