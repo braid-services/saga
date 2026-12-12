@@ -1,4 +1,9 @@
+<p align="center"><img src="https://raw.githubusercontent.com/braid-services/.github/main/braid.svg" alt="" width="100%"></p>
+
 # saga
+
+[![CI](https://github.com/braid-services/saga/actions/workflows/ci.yml/badge.svg)](https://github.com/braid-services/saga/actions/workflows/ci.yml)
+[![Coverage: 100%](https://img.shields.io/badge/coverage-100%25-brightgreen)](https://github.com/braid-services/saga/actions/workflows/ci.yml)
 
 Sagas for [braid.services/proc](https://github.com/braid-services/proc),
 package `saga`: durable workflows across services. Reserve, charge, ship,
