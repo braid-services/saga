@@ -3,7 +3,7 @@ module braid.services/saga
 go 1.27.1
 
 require (
-	braid.services/proc v0.4.3
+	braid.services/proc v0.5.0
 	google.golang.org/protobuf v1.36.12
 )
 
