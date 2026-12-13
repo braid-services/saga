@@ -370,6 +370,8 @@ Stores in etcd and in a leader's checkpoint, a wrapper for participants
 that answers a repeated key and refuses a lower fence, steps that run side
 by side, and retention of finished runs.
 
+The guide is [Sagas](https://braid.services/docs/sagas) on braid.services.
+
 [docs/DESIGN.md](docs/DESIGN.md) has the reasons behind the design,
 [docs/INVARIANTS.md](docs/INVARIANTS.md) what the package promises and the
 tests that hold it to that, and [CHANGES.md](CHANGES.md) how to move from
