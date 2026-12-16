@@ -598,11 +598,19 @@ func TestDataThatDoesNotEncode(t *testing.T) {
 
 func TestConcurrencyAndWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var running, most atomic.Int32
+		var mu sync.Mutex
+		var running, most int
 		d := saga.Define[text]("slow", twoSteps()...).
 			Do(first, func(ctx context.Context, r *run) error {
-				most.Store(max(most.Load(), running.Add(1)))
-				defer running.Add(-1)
+				mu.Lock()
+				running++
+				most = max(most, running)
+				mu.Unlock()
+				defer func() {
+					mu.Lock()
+					running--
+					mu.Unlock()
+				}()
 				time.Sleep(time.Second)
 				return r.Fire(evNext)
 			}).
@@ -629,11 +637,11 @@ func TestConcurrencyAndWait(t *testing.T) {
 				t.Fatalf("%s: %+v", id, s)
 			}
 		}
-		if most.Load() != 2 {
-			t.Fatalf("%d ran at once", most.Load())
+		synctest.Wait()
+		if most != 2 {
+			t.Fatalf("%d ran at once", most)
 		}
 		// The processes of runs are labelled by their saga, and gone once it waits.
-		synctest.Wait()
 		for _, p := range n.Processes() {
 			if strings.HasPrefix(p.Label, "saga:") {
 				t.Fatalf("a run's process outlived its work: %+v", p)
