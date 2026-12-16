@@ -1,5 +1,20 @@
 # Changes
 
+## v0.6.0 (2026-12-16)
+
+The saga API, metadata keys, PostgreSQL schema and advisory lock are
+unchanged. `braid.services/saga/postgres` v0.6.0 requires saga v0.6.0
+and can resume runs saved by v0.5.0.
+
+Requires [proc v0.6.0](https://github.com/braid-services/proc/releases/tag/v0.6.0).
+Its wire is compatible with v0.5.0, but `proc.Info` now contains a slice.
+Compare individual fields and use `proc.PID` rather than `proc.Info` as a map key.
+
+```sh
+go get braid.services/saga@v0.6.0
+go get braid.services/saga/postgres@v0.6.0
+```
+
 ## v0.5.0 (2026-12-12)
 
 For braid.services/proc v0.5.0, whose wire is new: a cluster moves to it all
