@@ -5,10 +5,10 @@ module braid.services/saga/postgres
 
 go 1.27.1
 
-require braid.services/saga v0.5.0
+require braid.services/saga v0.6.0
 
 require (
-	braid.services/proc v0.5.0 // indirect
+	braid.services/proc v0.6.0 // indirect
 	golang.org/x/net v0.57.0 // indirect
 	golang.org/x/sys v0.47.0 // indirect
 	golang.org/x/text v0.40.0 // indirect
