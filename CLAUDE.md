@@ -6,8 +6,10 @@ Guidance for Claude Code (claude.ai/code) working in this repository.
 work that spans services and outlasts a process. A run is a state of the
 saga's machine and a protobuf message, kept as one record in a `Store`.
 Engines on every node that share the store claim the runs that are due.
-`braid.services/saga/postgres` is the PostgreSQL store, a nested module;
-`postgres/integration` is its tests, a module of its own.
+`braid.services/saga/postgres` is the PostgreSQL store, and
+`braid.services/saga/sqlite` the SQLite one, each a nested module;
+`postgres/integration` and `sqlite/integration` are their tests, modules of
+their own.
 
 It is ported from floatdrop/grpcproc v0.17.0's saga package; grpcproc is
 frozen: nothing is fixed there. [docs/DESIGN.md](docs/DESIGN.md) says why
@@ -62,8 +64,8 @@ made.
 - **Before pushing:** fetch `origin/main` and rebase on it, then run the
   gate.
 - **Dependencies are the standard library, braid.services/proc and
-  protobuf**; for the tests, proc's `proctest`. `postgres` adds
-  `database/sql` and no driver; `postgres/integration` holds the drivers
+  protobuf**; for the tests, proc's `proctest`. `postgres` and `sqlite` add
+  `database/sql` and no driver; their `integration` modules hold the drivers
   and the embedded PostgreSQL. What saga needs of proc is changed there, in
   github.com/braid-services/proc, not worked around here.
 - **Names that travel say `braid`, names seen from Go say `saga`:** the
@@ -72,8 +74,8 @@ made.
 
 ## Commands
 
-Each of the three modules is built and tested in its own directory: `.`,
-`postgres` and `postgres/integration`.
+Each of the five modules is built and tested in its own directory: `.`,
+`postgres`, `postgres/integration`, `sqlite` and `sqlite/integration`.
 
 ```sh
 go test -race -count=1 ./...                         # the suite; always with -race
@@ -84,7 +86,7 @@ test -z "$(gofmt -l .)"                              # formatting gate
 The gate, as CI runs it, in each module. Run it before committing:
 
 ```sh
-scripts/invariants.sh && for d in . postgres postgres/integration; do
+scripts/invariants.sh && for d in . postgres postgres/integration sqlite sqlite/integration; do
   (cd $d && test -z "$(gofmt -l .)" && go vet ./... && golangci-lint run ./... \
     && go test -race -count=1 ./...) || break
 done
@@ -92,9 +94,9 @@ done
 
 CI also checks, and so does a change that touches them before it is
 committed: coverage at 100%, of `saga` by the root module's tests and of
-`postgres` by `integration`'s, which prints nothing when no statement is
-left unrun; and that each bug of `scripts/bugs.sh`, put back, fails a
-test:
+`postgres` and `sqlite` by their `integration`'s, which prints nothing when
+no statement is left unrun; and that each bug of `scripts/bugs.sh`, put
+back, fails a test:
 
 ```sh
 go test -count=1 -coverpkg=braid.services/saga -coverprofile=cover.out ./... >/dev/null \
@@ -108,8 +110,8 @@ mutation passes report each survivor not marked equivalent
 (`testdata/mutation/equivalent.txt`, or `//nomutant:` on its line).
 
 To work on saga with proc, a `go.work` (ignored by git) in this directory
-with `use . ./postgres ./postgres/integration ../proc` builds against the
-checkout beside it.
+with `use . ./postgres ./postgres/integration ./sqlite ./sqlite/integration
+../proc` builds against the checkout beside it.
 
 ## Tooling caveats
 

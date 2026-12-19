@@ -1,5 +1,25 @@
 # Changes
 
+## sqlite/v0.6.0 (2026-12-19)
+
+The first release of [`braid.services/saga/sqlite`](sqlite/README.md), a
+store in SQLite, a module of its own: for sagas on one machine, in a file
+that may be the application's own. It requires saga v0.6.0, which is
+unchanged, as is `braid.services/saga/postgres` v0.6.0. Its version is
+theirs, as the minor version of every module here is proc's.
+
+```sh
+go get braid.services/saga/sqlite@v0.6.0
+```
+
+### Added
+
+- `sqlite.NewStore` takes a `*sql.DB` the application opens, with a driver
+  of its choice: the tests run on modernc.org/sqlite and mattn/go-sqlite3.
+  `Migrate` makes the tables, or `Schema` is their SQL. [Its
+  README](sqlite/README.md#locks) says what the application sets on its
+  connections, and what to keep from.
+
 ## v0.6.0 (2026-12-16)
 
 The saga API, metadata keys, PostgreSQL schema and advisory lock are

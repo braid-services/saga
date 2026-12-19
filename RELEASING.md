@@ -1,13 +1,15 @@
 # Releasing
 
-Two modules from one repository, each released by a tag on main and its
+Three modules from one repository, each released by a tag on main and its
 notes in [CHANGES.md](CHANGES.md): `braid.services/saga`, tagged `vX.Y.Z`,
-and `braid.services/saga/postgres`, tagged `postgres/vX.Y.Z`.
-`postgres/integration` holds the tests of `postgres` and is never tagged.
-No script: each step below is one command or one check.
+`braid.services/saga/postgres`, tagged `postgres/vX.Y.Z`, and
+`braid.services/saga/sqlite`, tagged `sqlite/vX.Y.Z`. Their `integration`
+modules hold the tests of the two stores and are never tagged. What is said
+below of `postgres` is so of `sqlite`, its own name in place of it. No
+script: each step below is one command or one check.
 
 Before 1.0, a release that breaks the API or a name that travels (the
-metadata keys, `postgres`'s schema or its advisory lock) is a minor one
+metadata keys, a store's schema or `postgres`'s advisory lock) is a minor one
 (v0.N.0), and its notes say how to move; one that breaks neither is a
 patch (v0.N.M). `postgres` is released with each saga release that
 changes `Store` or `Record`, and requires that release.
@@ -16,7 +18,7 @@ changes `Store` or `Record`, and requires that release.
 
 1. **The notes.** CHANGES.md's section for the release, its heading the
    version and the date, says what broke and how to move, what was added,
-   and what was fixed, of both modules. Pushed to main first, so that the
+   and what was fixed, of every module. Pushed to main first, so that the
    checks below run on the commit to tag.
 2. **proc is a release.** `go.mod` requires a tagged version of
    braid.services/proc, not a commit of its main.
@@ -30,7 +32,8 @@ changes `Store` or `Record`, and requires that release.
      survivor unexplained.
 4. **The import paths are served.** From a clean module outside the
    repository, `GOPROXY=direct go list -m braid.services/saga@main` and
-   `GOPROXY=direct go list -m braid.services/saga/postgres@main` resolve.
+   `GOPROXY=direct go list -m braid.services/saga/postgres@main` resolve, and
+   `braid.services/saga/sqlite@main` likewise.
 
 ## The tags
 

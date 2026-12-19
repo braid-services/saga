@@ -150,7 +150,9 @@ beside the state, and a run let go while one is unseen stays due.
   `saga.Memory` keeps the runs in memory; `braid.services/saga/postgres`
   keeps them in PostgreSQL, a row per run with its inbox on it, so every
   change to a run is one statement on its row, and `Claim` skips a row
-  another statement holds; `sagatest.Store` is what every store must pass.
+  another statement holds; `braid.services/saga/sqlite` keeps the same row
+  in SQLite (see [One file](#one-file-one-writer)); `sagatest.Store` is what
+  every store must pass.
 - **The lease stays on the run's record.** A lease of its own, in a part
   of the store keyed apart from the runs, would let other modules reuse
   saga's fencing, at the cost of a transaction for every `Save` in
@@ -185,6 +187,52 @@ beside the state, and a run let go while one is unseen stays due.
   that cannot is `Stuck`. An undo must do nothing for a step that never
   happened. It builds a `Definition` like any other, so its runs are begun
   and asked about as any other's.
+
+## One file, one writer
+
+A service on one machine whose state is a SQLite file wants its sagas in
+that file, not a PostgreSQL beside it. `braid.services/saga/sqlite` is
+`postgres` made again for what SQLite is: a file with one write lock and no
+server.
+
+- **A change is a transaction that writes from its start.** There are no
+  row locks and no `SKIP LOCKED`, and none are missed: under `BEGIN
+  IMMEDIATE` nothing else writes, so a claim takes its runs, and a refused
+  signal learns why, with nothing changing between two statements. A
+  transaction begun as a read would have to become a write, which SQLite
+  refuses at once if another wrote meanwhile.
+- **The store waits for the lock itself.** An engine counts on every method
+  returning when its `ctx` ends, a `Renew` above all, and SQLite's own wait,
+  `busy_timeout`, does not end with it in mattn/go-sqlite3, nor in older
+  modernc.org/sqlite. So the store sets it to 0 on the connection it
+  borrows, asks again until it has the lock or its `ctx` ends, and puts it
+  back; and it does not wait past its `ctx` for a driver that meets a lock
+  as it opens a connection. Returning `SQLITE_BUSY` instead would be right
+  too, as an engine tries again what failed, but a busy file would then cost
+  renewals, and in the end leases, and fail a `Begin` that had only to wait.
+  It knows the error by SQLite's words, "database is locked", the one thing
+  drivers have in common, as the module requires none.
+- **A claim does not wait for long.** `postgres`'s skips the rows another
+  statement holds, and is answered at once; here it waits for whoever
+  writes, and an application's import may write for longer than a lease. The
+  engine counts a lease from before it asks for the claim, so one counted
+  from when the lock came would be given up by its engine while the store
+  kept everyone from the run for the whole of it. So the store counts from
+  the call as well, and a claim that has waited half a lease is given up.
+- **It asks every millisecond.** SQLite's lock goes to whoever asks as it
+  comes free, so a wait that backs off, as `busy_timeout`'s does, loses to a
+  program that writes without a pause: with waits that grew to 32 ms, a
+  renewal beside such a writer took up to five seconds, and engines lost
+  their leases. At one millisecond the median was 20 to 90 ms, and the worst
+  about a second. It costs little, as the writes of one `Store` take turns
+  in the program first, and one of them asks.
+- **The clock is the program's.** SQLite has no other: its `now` is the
+  same wall clock, to the millisecond. The store passes `time.Now`, kept in
+  microseconds as `postgres` keeps its times. Programs on one machine share
+  it, which is as far as a SQLite file is shared. It goes on while the
+  machine sleeps and an engine's monotonic clock does not, so after a long
+  sleep the store's leases are over before the engine's: I02 holds while
+  the two agree, and what it does not cover, the key and the fence do.
 
 ## No wire of its own
 

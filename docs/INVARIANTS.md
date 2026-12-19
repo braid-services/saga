@@ -40,9 +40,9 @@ the epoch, so the save of an engine whose claim was taken over is refused
 with `ErrLost`, however late it reaches the store.
 
 - **Enforced by:** `Store.Save` compares the epoch it is given with the
-  run's (`memory.Save`; `postgres`'s `UPDATE ... WHERE epoch`), and
-  `Claim` raises it; an engine saves under the epoch of its claim
-  (`Engine.save`). `sagatest.Store` checks every store
+  run's (`memory.Save`; `postgres`'s and `sqlite`'s `UPDATE ... WHERE
+  epoch`), and `Claim` raises it; an engine saves under the epoch of its
+  claim (`Engine.save`). `sagatest.Store` checks every store
 - **Builds on:** nothing of proc
 - **Guards:** FuzzEngines, TestMemoryStore
 - **FuzzEngines:** Fenced
@@ -134,8 +134,9 @@ soon as a run's work ends while it is full; never sooner. So once nothing
 is due, every run is `Done`, `Stuck`, or waits for a signal or its timer.
 
 - **Enforced by:** `Store.Claim` (`memory.Claim`, `unseen`; `postgres`'s
-  claim query); `Engine.loop`; `Engine.release` nudges for a signal that
-  came while it worked, and tells the loop of a wake within the tick
+  and `sqlite`'s claim queries); `Engine.loop`; `Engine.release` nudges for
+  a signal that came while it worked, and tells the loop of a wake within
+  the tick
 - **Builds on:** proc's I21 (a monitor fires once, when it is due)
 - **Guards:** FuzzEngines, TestAClusterSharingAStore,
   TestASignalAsTheRunIsLetGo, TestASignalDoesNotCutABackoffShort,

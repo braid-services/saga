@@ -21,7 +21,8 @@
 // KeyOf.
 //
 // Memory keeps the runs in memory; braid.services/saga/postgres keeps them
-// in PostgreSQL; sagatest.Store checks a Store of one's own. The README has
-// the whole of it, docs/DESIGN.md why each part is as it is, and
-// docs/INVARIANTS.md what the package promises.
+// in PostgreSQL, and braid.services/saga/sqlite in SQLite; sagatest.Store
+// checks a Store of one's own. The README has the whole of it,
+// docs/DESIGN.md why each part is as it is, and docs/INVARIANTS.md what the
+// package promises.
 package saga

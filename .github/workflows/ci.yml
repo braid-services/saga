@@ -25,6 +25,11 @@ jobs:
           - name: integration
             dir: postgres/integration
             cover: braid.services/saga/postgres
+          - name: sqlite
+            dir: sqlite
+          - name: sqlite integration
+            dir: sqlite/integration
+            cover: braid.services/saga/sqlite
     defaults:
       run:
         working-directory: ${{ matrix.dir }}

@@ -10,9 +10,10 @@ package `saga`: durable workflows across services. Reserve, charge, ship,
 and undo what was done when a later step cannot be. Each run is kept in a
 store, so with a store that outlasts the program, a crash, a restart or a
 lost node is followed by the run going on from where it was. The stores
-are in memory, which the nodes of one program can share, and in
-PostgreSQL, in [`braid.services/saga/postgres`](postgres/README.md) (see
-[Stores](#stores)).
+are in memory, which the nodes of one program can share; in PostgreSQL, in
+[`braid.services/saga/postgres`](postgres/README.md); and in a SQLite file,
+which the programs of one machine can share, in
+[`braid.services/saga/sqlite`](sqlite/README.md) (see [Stores](#stores)).
 
 ```sh
 go get braid.services/saga
@@ -349,6 +350,15 @@ PostgreSQL:
 store, err := postgres.NewStore(db, "braid_sagas") // db is a *sql.DB
 err = store.Migrate(ctx)                            // or apply store.Schema() yourself
 eng, err := saga.Start(node, saga.Config{Store: store}, orders)
+```
+
+[`braid.services/saga/sqlite`](sqlite/README.md) keeps them in SQLite, in a
+file that may be the application's own: for a service on one machine, with
+nothing else to run. It is made the same way, and its README says what the
+application sets on its connections:
+
+```go
+store, err := sqlite.NewStore(db, "braid_sagas") // db is a *sql.DB
 ```
 
 A store of your own must pass
