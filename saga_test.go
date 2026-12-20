@@ -474,8 +474,11 @@ func TestSignals(t *testing.T) {
 		if err := d.Notify(ctx, e, "none", evGo); !errors.Is(err, saga.ErrNoRun) {
 			t.Fatalf("signal to no run: %v", err)
 		}
-		if err := d.Notify(ctx, e, "1", evTimeout); err == nil {
-			t.Fatal("sent an event the saga does not accept")
+		// Not accepted, and accepted with another payload.
+		for _, ev := range []saga.Event[saga.Unit]{evTimeout, saga.NewEvent[saga.Unit]("paid")} {
+			if err := d.Notify(ctx, e, "1", ev); err == nil || !strings.Contains(err.Error(), "is not one it accepts") {
+				t.Fatalf("%v, an event the saga does not accept: %v", ev, err)
+			}
 		}
 		if err := d.Signal(ctx, e, "1", evPaid, wrapperspb.String("\xff")); err == nil {
 			t.Fatal("sent a payload that does not encode")

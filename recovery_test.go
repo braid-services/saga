@@ -715,6 +715,11 @@ func TestStartRefuses(t *testing.T) {
 		if _, err := saga.Start(n, saga.Config{Store: saga.Memory()}, saga.Define[text]("x", noName...)); err == nil || strings.Contains(err.Error(), "Initial") {
 			t.Errorf("a rule with no event, first: %v", err)
 		}
+		// An engine given no name is "saga".
+		engine(t, n, saga.Memory())
+		if _, err := saga.Start(n, saga.Config{Store: saga.Memory(), Name: "saga"}); !errors.Is(err, proc.ErrNameTaken) {
+			t.Errorf("a second engine named saga: %v", err)
+		}
 	})
 }
 
@@ -1527,6 +1532,34 @@ func TestTheLeaseIsLetGoAfterTheLastRenewal(t *testing.T) {
 		s := wait(t, d, engine(t, c.Node("b"), store, d), "1")
 		if took := s.Updated.Sub(began); s.Status != saga.Done || took > time.Second {
 			t.Fatalf("%+v, %v after a stopped", s, took)
+		}
+	})
+}
+
+// A node that stops does not ask the store to let go of a run whose lease it
+// lost: one that does not answer would hold the stop up.
+func TestAStopLeavesALostRun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := proctest.New(t, "a")
+		store := &flaky{Store: saga.Memory(), hang: make(chan struct{})}
+		finish := make(chan struct{})
+		d := saga.Define[text]("stubborn", twoSteps()...).Do(first, func(ctx context.Context, _ *run) error {
+			<-finish // whatever its ctx
+			return context.Cause(ctx)
+		})
+		begin(t, d, engine(t, c.Node("a"), store, d), "1")
+		time.Sleep(25 * time.Second) // the lease is given up at 22.5s
+		stopped := make(chan struct{})
+		go func() {
+			c.Stop("a")
+			close(stopped)
+		}()
+		synctest.Wait()
+		began := time.Now()
+		close(finish)
+		<-stopped
+		if took := time.Since(began); took > 0 {
+			t.Fatalf("stopped %v after the effect ended", took)
 		}
 	})
 }
