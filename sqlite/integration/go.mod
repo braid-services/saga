@@ -11,7 +11,7 @@ replace (
 
 require (
 	braid.services/proc v0.7.0
-	braid.services/saga v0.6.0
+	braid.services/saga v0.7.0
 	braid.services/saga/sqlite v0.0.0
 	github.com/mattn/go-sqlite3 v1.14.55
 	google.golang.org/protobuf v1.36.12

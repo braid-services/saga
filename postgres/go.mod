@@ -5,7 +5,7 @@ module braid.services/saga/postgres
 
 go 1.27.1
 
-require braid.services/saga v0.6.0
+require braid.services/saga v0.7.0
 
 require (
 	braid.services/proc v0.7.0 // indirect
@@ -16,5 +16,3 @@ require (
 	google.golang.org/grpc v1.84.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 )
-
-replace braid.services/saga => ../
