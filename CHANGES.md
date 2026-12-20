@@ -1,6 +1,6 @@
 # Changes
 
-## v0.7.0 (unreleased)
+## v0.7.0 (2026-12-20)
 
 Priorities of runs, and limits on how many are at a step at once, on all the
 nodes that share a store. Of every module: `braid.services/saga/postgres` and
