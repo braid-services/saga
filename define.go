@@ -96,6 +96,7 @@ type step struct {
 	attempts  int
 	min, max  time.Duration
 	otherwise *eventRef
+	under     []Limit // one at most
 }
 
 // Attempts bounds how many times an effect is run in one visit before it has
@@ -132,11 +133,12 @@ func (s *step) wait(n int) time.Duration {
 // it with Define and its methods, then give it to Start. Its other methods
 // begin runs and ask about them, through an Engine.
 type Definition[S comparable, D proto.Message] struct {
-	name    string
-	version uint64
-	m       *machine[S]
-	states  map[string]S
-	names   map[S]string
+	name     string
+	version  uint64
+	priority Priority
+	m        *machine[S]
+	states   map[string]S
+	names    map[S]string
 
 	effects map[S]Effect[S, D]
 	steps   map[S]*step
@@ -234,11 +236,22 @@ func (d *Definition[S, D]) taken(what string, ev eventRef) bool {
 // Version says which version of the saga this program has; 0 if it never
 // says. A run keeps the highest version that began, signalled or worked on
 // it, and an engine works only on runs its version reaches. So raise it when
-// the machine gains a state, an event or a timer: in a rolling deploy, the
-// old program then leaves alone the runs the new one has touched, which it
-// could not read. Runs of an older version are taken up as they are.
+// the machine gains a state, an event or a timer, or an effect comes Under a
+// limit: in a rolling deploy, the old program then leaves alone the runs the
+// new one has touched, which it could not read, or would work on with no
+// slot. Runs of an older version are taken up as they are.
 func (d *Definition[S, D]) Version(v uint64) *Definition[S, D] {
 	d.version = v
+	return d
+}
+
+// Priority is that of the runs begun from here on, unless Begin gives one
+// its own; Normal if the saga never says. A run keeps it to its end.
+func (d *Definition[S, D]) Priority(p Priority) *Definition[S, D] {
+	if err := p.valid(); err != nil {
+		d.errs = append(d.errs, fmt.Errorf("saga %s: %w", d.name, err))
+	}
+	d.priority = p
 	return d
 }
 
@@ -260,6 +273,14 @@ func (d *Definition[S, D]) Do(state S, effect Effect[S, D], opts ...StepOption) 
 	}
 	if st.otherwise != nil {
 		d.taken("Otherwise fires", *st.otherwise)
+	}
+	if n := len(st.under); n > 1 {
+		d.errs = append(d.errs, fmt.Errorf("saga %s: %v: an effect is under one limit at most, not %d", d.name, state, n))
+	}
+	for _, l := range st.under {
+		if err := l.valid(); err != nil {
+			d.errs = append(d.errs, fmt.Errorf("saga %s: %v: %w", d.name, state, err))
+		}
 	}
 	d.effects[state], d.steps[state] = effect, st
 	return d
@@ -340,6 +361,26 @@ func (d *Definition[S, D]) sagaVersion() uint64 { return d.version }
 
 func (d *Definition[S, D]) validate() error { return errors.Join(d.errs...) }
 
+// limits are the limits of the effects that are under one, by the state's
+// name.
+func (d *Definition[S, D]) limits() map[string]Limit {
+	out := map[string]Limit{}
+	for st, s := range d.steps {
+		for _, l := range s.under {
+			out[d.names[st]] = l
+		}
+	}
+	return out
+}
+
+// limitOf names the limit st's effect is under, "" for none.
+func (d *Definition[S, D]) limitOf(st S) string {
+	if s := d.steps[st]; s != nil && len(s.under) > 0 {
+		return s.under[0].Name
+	}
+	return ""
+}
+
 // Snapshot is a run as Get and Wait report it.
 type Snapshot[S comparable, D proto.Message] struct {
 	ID       string
@@ -349,6 +390,7 @@ type Snapshot[S comparable, D proto.Message] struct {
 	Attempts int    // failures of the state's effect in this visit
 	Error    string // the last, or why the run is Stuck
 	Cause    string // the error an Otherwise last fired with
+	Limit    string // the Limit, by Name, its effect waits for a slot of, or runs with one
 	Updated  time.Time
 }
 
@@ -357,23 +399,36 @@ type Snapshot[S comparable, D proto.Message] struct {
 // is no error and changes nothing. id is the run's idempotency key for
 // whoever begins it, UTF-8 with no NUL. e must have been started with d, as
 // for every method that takes an engine.
-func (d *Definition[S, D]) Begin(ctx context.Context, e *Engine, id string, data D) (bool, error) {
+func (d *Definition[S, D]) Begin(ctx context.Context, e *Engine, id string, data D, opts ...BeginOption) (bool, error) {
 	if err := d.started(e); err != nil {
 		return false, err
 	}
 	if id == "" || !isText(id) {
 		return false, fmt.Errorf("saga %s: a run's id is UTF-8 with no NUL, and not empty: %q", d.name, id)
 	}
+	as := beginning{priority: d.priority}
+	for _, opt := range opts {
+		opt(&as)
+	}
+	if err := as.priority.valid(); err != nil {
+		return false, fmt.Errorf("saga %s: run %s: %w", d.name, id, err)
+	}
 	b, err := proto.Marshal(data)
 	if err != nil {
 		return false, fmt.Errorf("saga %s: encode: %w", d.name, err)
 	}
 	now := time.Now()
-	r := Record{Saga: d.name, ID: id, SagaVersion: d.version, Data: b, Wake: now}
+	r := Record{Saga: d.name, ID: id, SagaVersion: d.version, Data: b, Priority: as.priority, Since: now}
 	d.enter(&r, d.m.initial, now)
-	_, created, err := e.cfg.Store.Create(ctx, r)
+	if r.Limit = d.limitOf(d.m.initial); r.Limit != "" {
+		r.Wake = time.Time{} // it waits for a slot, and nothing else
+	}
+	kept, created, err := e.cfg.Store.Create(ctx, r)
 	if err != nil {
 		return false, err
+	}
+	if created && kept.SagaVersion > d.version {
+		e.outdated(d.name)
 	}
 	e.nudge()
 	return created, nil
@@ -433,7 +488,7 @@ func (d *Definition[S, D]) Get(ctx context.Context, e *Engine, id string) (Snaps
 	if err != nil {
 		return Snapshot[S, D]{}, err
 	}
-	return Snapshot[S, D]{ID: r.ID, State: st, Data: data, Status: r.Status, Attempts: r.Attempts, Error: r.Error, Cause: r.Cause, Updated: r.UpdatedAt}, nil
+	return Snapshot[S, D]{ID: r.ID, State: st, Data: data, Status: r.Status, Attempts: r.Attempts, Error: r.Error, Cause: r.Cause, Limit: r.Limit, Updated: r.UpdatedAt}, nil
 }
 
 // Wait returns a run once it is Done or Stuck, asking the store every
@@ -466,7 +521,8 @@ func (d *Definition[S, D]) decode(r *Record) (S, D, error) {
 	return st, data, nil
 }
 
-// enter puts a run in st: a new visit, its effect to run, its timer set.
+// enter puts a run in st: a new visit, its effect to run, its timer set. It
+// keeps its place among the runs that are ready.
 func (d *Definition[S, D]) enter(r *Record, st S, now time.Time) {
 	r.State = d.names[st]
 	r.Visit++

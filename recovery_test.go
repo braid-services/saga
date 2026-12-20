@@ -72,28 +72,28 @@ func (f *flaky) Create(ctx context.Context, r saga.Record) (saga.Record, bool, e
 	return f.Store.Create(ctx, r)
 }
 
-func (f *flaky) Claim(ctx context.Context, owner string, sagas map[string]uint64, ttl time.Duration, n int) ([]saga.Record, error) {
+func (f *flaky) Claim(ctx context.Context, c saga.ClaimSpec) (saga.Claimed, error) {
 	if err := f.err("Claim"); err != nil {
-		return nil, err
+		return saga.Claimed{}, err
 	}
-	runs, err := f.Store.Claim(ctx, owner, sagas, ttl, n)
-	for i := range runs {
-		runs[i].LeaseUntil = runs[i].LeaseUntil.Add(-f.behind)
+	got, err := f.Store.Claim(ctx, c)
+	for i := range got.Runs {
+		got.Runs[i].LeaseUntil = got.Runs[i].LeaseUntil.Add(-f.behind)
 	}
 	f.mu.Lock()
 	late, hook := f.late, f.onClaim
-	if len(runs) > 0 {
+	if len(got.Runs) > 0 {
 		f.onClaim = nil
 	}
 	f.mu.Unlock()
-	if hook != nil && len(runs) > 0 {
+	if hook != nil && len(got.Runs) > 0 {
 		hook()
 	}
 	select {
 	case <-time.After(late):
-		return runs, err
+		return got, err
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return saga.Claimed{}, ctx.Err()
 	}
 }
 
@@ -771,11 +771,11 @@ type claimLog struct {
 	at []time.Time
 }
 
-func (c *claimLog) Claim(ctx context.Context, owner string, sagas map[string]uint64, ttl time.Duration, n int) ([]saga.Record, error) {
+func (c *claimLog) Claim(ctx context.Context, spec saga.ClaimSpec) (saga.Claimed, error) {
 	c.mu.Lock()
 	c.at = append(c.at, time.Now())
 	c.mu.Unlock()
-	return c.Store.Claim(ctx, owner, sagas, ttl, n)
+	return c.Store.Claim(ctx, spec)
 }
 
 // since is when the store was asked to claim from t on, as times after t.
@@ -1387,15 +1387,26 @@ func TestASignalLeavesABackoff(t *testing.T) {
 	})
 }
 
-// The state a timer moves a run to is saved before its effect runs.
+// The state a timer or a signal moves a run to is saved before its effect
+// runs.
 // Guards I03.
-func TestATimersStateIsSavedFirst(t *testing.T) {
+func TestAStateIsSavedBeforeItsEffect(t *testing.T) {
+	for _, by := range []string{"timer", "signal"} {
+		t.Run(by, func(t *testing.T) { savedBeforeItsEffect(t, by == "signal") })
+	}
+}
+
+func savedBeforeItsEffect(t *testing.T, signalled bool) {
 	synctest.Test(t, func(t *testing.T) {
-		m := []saga.Rule[state]{saga.Initial(first), saga.From(first).On(evTimeout).To(second), saga.From(second).On(evNext).To(done)}
+		m := []saga.Rule[state]{
+			saga.Initial(first), saga.From(first).On(evTimeout).To(second), saga.From(first).On(evPaid).To(second),
+			saga.From(second).On(evNext).To(done),
+		}
 		store := saga.Memory()
 		var saved atomic.Value // the state the store held as second's effect ran
 		d := saga.Define[text]("timed", m...).
 			After(first, time.Second, evTimeout).
+			Accept(evPaid, func(text, *wrapperspb.StringValue) {}).
 			Do(second, func(ctx context.Context, r *run) error {
 				rec, _, _ := store.Get(ctx, "timed", r.ID())
 				saved.Store(rec.State)
@@ -1403,6 +1414,11 @@ func TestATimersStateIsSavedFirst(t *testing.T) {
 			})
 		e := engine(t, proctest.New(t, "a").Node("a"), store, d)
 		begin(t, d, e, "1")
+		if signalled {
+			if err := d.Signal(t.Context(), e, "1", evPaid, wrapperspb.String("")); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if s := wait(t, d, e, "1"); s.State != done || saved.Load() != "second" {
 			t.Fatalf("%+v, the store had %v", s, saved.Load())
 		}

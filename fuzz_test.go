@@ -30,10 +30,13 @@ import (
 // is stuck, or waits for a signal with none unseen; no save landed under an
 // epoch not the run's; each visit to a state with an effect had it run;
 // each attempt's key names a visit the run made; no two attempts of a run
-// overlap; nothing a failed attempt wrote to the run's data was kept; and
-// each signal sent was taken once or waits. synctest fails a run that
-// leaves a goroutine blocked once the cluster stops.
-// Guards I01, I02, I03, I04, I05.
+// overlap; nothing a failed attempt wrote to the run's data was kept; each
+// signal sent was taken once or waits; no claim passed over a run for one
+// behind it, and no run lost its place but by waiting; and no more attempts
+// were under the limit at once than it has slots, which were given its
+// spacing apart. synctest fails a run that leaves a goroutine blocked once
+// the cluster stops.
+// Guards I01, I02, I03, I04, I05, I13, I14, I15.
 func FuzzEngines(f *testing.F) {
 	for _, seed := range [][]byte{
 		{},                                    // nothing
@@ -51,6 +54,9 @@ func FuzzEngines(f *testing.F) {
 		{0, 1, 6, 2, 3, 9, 6, 200, 3, 0},      // a's save lands after its lease, when b has the run
 		{0, 2, 6, 2, 3, 3, 6, 200, 3, 0},      // a cut off while an effect longer than a lease runs
 		{0, 0, 6, 120, 1, 0, 6, 20},           // paid while in late, which waits for nothing else
+		{0, 8, 0, 5, 0, 50, 0, 11, 6, 200},    // four runs of as many priorities, for two slots
+		{0, 8, 0, 5, 0, 2, 5, 0, 6, 200},      // a killed with the slots, and one more run begun
+		{0, 8, 0, 5, 3, 3, 0, 2, 6, 200},      // a cut off with the slots, and one more run begun
 	} {
 		f.Add(seed)
 	}
@@ -62,7 +68,8 @@ func FuzzEngines(f *testing.F) {
 // The fuzzer's saga: a takes time and fails for a while, or for good, to
 // failed; b waits for paid, taking notes as they come, until its timer, and
 // late then waits for paid with no timer; c fails for a while, or for
-// good, and is then stuck. A failed attempt writes "!" to the run's data.
+// good, and is then stuck. a and c are under one limit. A failed attempt
+// writes "!" to the run's data.
 type fstate string
 
 const (
@@ -81,13 +88,15 @@ var (
 	fNote    = saga.NewEvent[*wrapperspb.StringValue]("note")
 	fTimeout = saga.NewEvent[saga.Unit]("timeout")
 
+	fuzzLimit = saga.Limit{Name: "fz", Slots: 2, Spacing: 3 * time.Second}
+
 	fuzzNodes = []string{"a", "b", "c"}
 )
 
 // The operations, an input's even bytes modulo opCount; the byte after each
 // is its argument.
 const (
-	opBegin  = iota // run arg%4 through node arg/4%3, its plan the rest of arg
+	opBegin  = iota // run arg%4 through node arg/4%3, its priority arg%5, its plan the rest of arg
 	opPaid          // a paid signal to run arg%4 through node arg/4%3
 	opNote          // a note to run arg%4 through node arg/4%3
 	opStore         // node arg%3's way to the store: healed, cut, hanging or slow, by arg/3%4
@@ -129,6 +138,7 @@ type fuzzWorld struct {
 	attempts []attempt                  // ended
 	visits   map[string]map[string]bool // each run's visits, "state/visit", by the records written
 	sent     map[string]string          // the run each signal Signal took went to, by payload id
+	given    time.Time                  // when the last slot was
 	broken   []string
 }
 
@@ -150,9 +160,9 @@ func newFuzzWorld(t *testing.T) *fuzzWorld {
 		saga.From(fLate).On(fNote).Stay(),
 		saga.From(fC).On(fNext).To(fDone),
 	).
-		Do(fA, w.effect(fA), saga.Attempts(4), saga.Backoff(time.Second, 4*time.Second), saga.Otherwise(fFail)).
+		Do(fA, w.effect(fA), saga.Attempts(4), saga.Backoff(time.Second, 4*time.Second), saga.Otherwise(fFail), saga.Under(fuzzLimit)).
 		Do(fB, w.effect(fB)).
-		Do(fC, w.effect(fC), saga.Attempts(3), saga.Backoff(time.Second, 2*time.Second)).
+		Do(fC, w.effect(fC), saga.Attempts(3), saga.Backoff(time.Second, 2*time.Second), saga.Under(fuzzLimit)).
 		After(fB, 40*time.Second, fTimeout).
 		Accept(fPaid, apply).
 		Accept(fNote, apply)
@@ -219,8 +229,8 @@ func (w *fuzzWorld) run(ops []byte) {
 		}
 	}
 	// Long enough for every run to settle: slow writes land, leases run out,
-	// b's timer fires, and a's and c's attempts are spent.
-	time.Sleep(15 * time.Minute)
+	// b's timer fires, and a's and c's attempts are spent, two at once.
+	time.Sleep(25 * time.Minute)
 	synctest.Wait()
 	w.check()
 }
@@ -242,7 +252,7 @@ func (w *fuzzWorld) op(op byte, arg int) {
 			w.plans[id] = plan{aFails: arg / 12 % 6, cFails: arg / 72 % 4, takes: []time.Duration{0, 7 * time.Second, 40 * time.Second}[arg%3]}
 		}
 		w.mu.Unlock()
-		_, _ = w.def.Begin(ctx, e, id, wrapperspb.String(""))
+		_, _ = w.def.Begin(ctx, e, id, wrapperspb.String(""), saga.WithPriority(saga.Priority(arg%5)+saga.Lowest))
 	case opPaid, opNote:
 		ev := fPaid
 		if op == opNote {
@@ -304,10 +314,68 @@ func (w *fuzzWorld) visit(r saga.Record) {
 	w.visits[r.ID][r.State+"/"+strconv.FormatUint(r.Visit, 10)] = true
 }
 
+// claimed checks what a Claim of at most n took, of the runs as they were
+// before it. Called with w.mu held.
+func (w *fuzzWorld) claimed(was []saga.Record, got []saga.Record, n int) {
+	now := time.Now()
+	ahead := func(a, b saga.Record) bool {
+		return a.Priority > b.Priority || a.Priority == b.Priority && a.Since.Before(b.Since)
+	}
+	held := 0
+	left := map[string]saga.Record{} // the runs that could have been taken
+	for _, r := range was {
+		switch {
+		case r.LeaseUntil.After(now):
+			if r.Limit != "" {
+				held++
+			}
+		case r.Status == saga.Active:
+			left[r.ID] = r
+		}
+	}
+	slots := 0
+	for _, r := range got {
+		delete(left, r.ID)
+		if r.Limit != "" {
+			slots++
+		}
+	}
+	if slots > 0 {
+		if apart := now.Sub(w.given); held+slots > fuzzLimit.Slots || slots > 1 || apart < fuzzLimit.Spacing {
+			w.broke("Spacing: %d slots given, with %d held, %v after the last", slots, held, apart)
+		}
+		w.given = now
+	}
+	for _, r := range left {
+		due := !r.Wake.IsZero() && !r.Wake.After(now) || len(r.Inbox) > 0 && r.Inbox[len(r.Inbox)-1].Seq > r.Seen
+		waits := !due && r.Limit != "" && !r.RetryAt.After(now)
+		for _, c := range got {
+			if ahead(r, c) && (due || waits && c.Limit != "") {
+				w.broke("Order: run %s was passed over for %s", r.ID, c.ID)
+			}
+		}
+		if len(got) < n && (due || waits && held+slots < fuzzLimit.Slots && now.Sub(w.given) >= fuzzLimit.Spacing) {
+			w.broke("Order: run %s was left, with a place for it", r.ID)
+		}
+	}
+}
+
 func (w *fuzzWorld) check() {
 	ctx := w.t.Context()
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	under := slices.DeleteFunc(slices.Clone(w.attempts), func(a attempt) bool { return a.state == fB })
+	for _, a := range under {
+		n := 0
+		for _, b := range under {
+			if !b.start.After(a.start) && b.end.After(a.start) {
+				n++
+			}
+		}
+		if n > fuzzLimit.Slots {
+			w.broke("Limit: %d attempts were under it as that of %s began", n, a.key)
+		}
+	}
 	effects := map[string]bool{string(fA): true, string(fB): true, string(fC): true} // late has none
 	for id := range w.plans {
 		r, ok, err := w.mem.Get(ctx, "fz", id)
@@ -477,9 +545,12 @@ func (s *fuzzStore) Create(ctx context.Context, r saga.Record) (saga.Record, boo
 	return f.r, f.ok, err
 }
 
-func (s *fuzzStore) Claim(ctx context.Context, owner string, sagas map[string]uint64, ttl time.Duration, n int) ([]saga.Record, error) {
-	return call(s, ctx, func(ctx context.Context) ([]saga.Record, error) {
-		return s.Store.Claim(ctx, owner, sagas, ttl, n)
+func (s *fuzzStore) Claim(ctx context.Context, c saga.ClaimSpec) (saga.Claimed, error) {
+	return call(s, ctx, func(ctx context.Context) (saga.Claimed, error) {
+		was, _ := s.List(ctx, "fz")
+		got, err := s.Store.Claim(ctx, c)
+		s.w.claimed(was, got.Runs, c.N)
+		return got, err
 	})
 }
 
@@ -492,6 +563,10 @@ func (s *fuzzStore) Save(ctx context.Context, r saga.Record) (saga.Record, error
 				s.w.broke("Fenced: a save under epoch %d landed on run %s, whose epoch was %d", r.Epoch, r.ID, was.Epoch)
 			}
 			s.w.visit(kept)
+			waits := kept.EffectDone || kept.State == string(fLate)
+			if kept.Status == saga.Active && !waits && !kept.Since.Equal(was.Since) {
+				s.w.broke("Place: run %s, ready since %v, was saved as ready since %v", r.ID, was.Since, kept.Since)
+			}
 		}
 		return kept, err
 	})

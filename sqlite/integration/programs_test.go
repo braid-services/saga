@@ -45,7 +45,7 @@ func program(ctx context.Context, path string) error {
 		}
 	}
 	for {
-		got, err := s.Claim(ctx, fmt.Sprint(os.Getpid()), map[string]uint64{"a": 0}, time.Minute, 3)
+		got, err := claim(ctx, s, fmt.Sprint(os.Getpid()), map[string]uint64{"a": 0}, time.Minute, 3)
 		if err != nil || len(got) == 0 {
 			return err
 		}

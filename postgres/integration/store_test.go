@@ -1,17 +1,22 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"net"
+	"os"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 	_ "github.com/lib/pq"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
@@ -238,7 +243,7 @@ func TestClaimsAtOnce(t *testing.T) {
 		owner := fmt.Sprint("e", e)
 		wg.Go(func() {
 			for {
-				got, err := s.Claim(ctx, owner, map[string]uint64{"a": 0}, time.Minute, 3)
+				got, err := claim(ctx, s, owner, map[string]uint64{"a": 0}, time.Minute, 3)
 				if err != nil {
 					t.Error(err)
 					return
@@ -281,14 +286,18 @@ func TestErrors(t *testing.T) {
 	if err := s.Signal(ctx, "a", "1", saga.Signal{Event: "x", Version: huge}); err == nil {
 		t.Fatal("signal: a version past a bigint was taken")
 	}
-	if got, err := s.Claim(ctx, "e", map[string]uint64{"a": 0}, time.Minute, 0); got != nil || err != nil {
+	if got, err := claim(ctx, s, "e", map[string]uint64{"a": 0}, time.Minute, 0); got != nil || err != nil {
 		t.Fatalf("claim of none: %v %v", got, err)
 	}
-	if got, err := s.Claim(ctx, "e", nil, time.Minute, 1); got != nil || err != nil {
+	if got, err := claim(ctx, s, "e", nil, time.Minute, 1); got != nil || err != nil {
 		t.Fatalf("claim of no saga: %v %v", got, err)
 	}
-	if _, err := s.Claim(ctx, "e", map[string]uint64{"a": huge}, time.Minute, 1); err == nil {
+	if _, err := claim(ctx, s, "e", map[string]uint64{"a": huge}, time.Minute, 1); err == nil {
 		t.Fatal("claim: a version past a bigint was taken")
+	}
+	one := saga.Limit{Name: "one", Slots: 1}
+	if _, err := claim(ctx, s, "e", map[string]uint64{"a": 0}, time.Minute, 1, saga.Limit{Name: "\xff", Slots: 1}); err == nil {
+		t.Fatal("claim: a bad limit was taken")
 	}
 
 	// Text that is not UTF-8 is refused by the database, as each query runs.
@@ -296,10 +305,13 @@ func TestErrors(t *testing.T) {
 	if _, _, err := s.Create(ctx, saga.Record{Saga: bad, ID: "1"}); err == nil {
 		t.Fatal("create: bad text taken")
 	}
-	if _, err := s.Claim(ctx, bad, map[string]uint64{"a": 0}, time.Minute, 1); err == nil {
+	if _, err := claim(ctx, s, bad, map[string]uint64{"a": 0}, time.Minute, 1); err == nil {
 		t.Fatal("claim: bad owner taken")
 	}
-	if _, err := s.Claim(ctx, "e", map[string]uint64{bad: 0}, time.Minute, 1); err == nil {
+	if _, err := claim(ctx, s, bad, map[string]uint64{"a": 0}, time.Minute, 1, one); err == nil {
+		t.Fatal("claim: bad owner taken, under a limit")
+	}
+	if _, err := claim(ctx, s, "e", map[string]uint64{bad: 0}, time.Minute, 1); err == nil {
 		t.Fatal("claim: bad saga taken")
 	}
 	if _, err := s.Save(ctx, saga.Record{Saga: bad, ID: "1"}); err == nil {
@@ -339,19 +351,794 @@ func TestErrors(t *testing.T) {
 	for name, call := range map[string]func() error{
 		"migrate": func() error { return gone.Migrate(ctx) },
 		"create":  func() error { _, _, err := gone.Create(ctx, saga.Record{Saga: "a", ID: "1"}); return err },
-		"claim":   func() error { _, err := gone.Claim(ctx, "e", map[string]uint64{"a": 0}, time.Minute, 1); return err },
-		"save":    func() error { _, err := gone.Save(ctx, saga.Record{Saga: "a", ID: "1"}); return err },
-		"renew":   func() error { return gone.Renew(ctx, "a", "1", 1, time.Minute) },
-		"signal":  func() error { return gone.Signal(ctx, "a", "1", saga.Signal{Event: "x"}) },
-		"resume":  func() error { return gone.Resume(ctx, "a", "1") },
-		"get":     func() error { _, _, err := gone.Get(ctx, "a", "1"); return err },
-		"list":    func() error { _, err := gone.List(ctx, "a"); return err },
+		"claim":   func() error { _, err := claim(ctx, gone, "e", map[string]uint64{"a": 0}, time.Minute, 1); return err },
+		"claim under a limit": func() error {
+			_, err := claim(ctx, gone, "e", map[string]uint64{"a": 0}, time.Minute, 1, one)
+			return err
+		},
+		"save":   func() error { _, err := gone.Save(ctx, saga.Record{Saga: "a", ID: "1"}); return err },
+		"renew":  func() error { return gone.Renew(ctx, "a", "1", 1, time.Minute) },
+		"signal": func() error { return gone.Signal(ctx, "a", "1", saga.Signal{Event: "x"}) },
+		"resume": func() error { return gone.Resume(ctx, "a", "1") },
+		"get":    func() error { _, _, err := gone.Get(ctx, "a", "1"); return err },
+		"list":   func() error { _, err := gone.List(ctx, "a"); return err },
 	} {
 		if err := call(); err == nil || errors.Is(err, saga.ErrLost) || errors.Is(err, saga.ErrNoRun) {
 			t.Errorf("%s on a closed database: %v", name, err)
 		}
 	}
 }
+
+// A claim that cannot meet a limit, or a saga under it, is an error, and
+// meets neither.
+func TestALimitNotMet(t *testing.T) {
+	for name, in := range map[string]string{
+		"a table away":       `ALTER TABLE "%[1]s" RENAME TO "%[1]s_away"`,
+		"a limit refused":    `ALTER TABLE "%s$limits" ADD CHECK (name <> 'one')`,
+		"a saga refused":     `ALTER TABLE "%s$sagas" ADD CHECK (saga <> 'a')`,
+		"no table of limits": `DROP TABLE "%s$limits"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, table := named(t)
+			ctx := t.Context()
+			_, err := db().ExecContext(ctx, fmt.Sprintf(in, table))
+			must(t, err)
+			if got, err := s.Claim(ctx, saga.ClaimSpec{Owner: "e", Lease: time.Minute, N: 1, Sagas: map[string]uint64{"a": 0},
+				Limits: []saga.Limit{{Name: "one", Slots: 1}}, Limited: map[string]map[string]string{"a": {"s": "one"}}}); err == nil {
+				t.Fatalf("claimed %+v", got)
+			}
+			var met int
+			if err := db().QueryRowContext(ctx, `SELECT count(*) FROM "`+table+`$sagas"`).Scan(&met); err != nil || met != 0 {
+				t.Fatalf("%d sagas met, %v", met, err)
+			}
+		})
+	}
+}
+
+// A run that a program of a lower version is beginning as a claim takes the
+// saga from such programs is taken as well: the claim waits for it.
+func TestALimitMeetsARunBeingBegun(t *testing.T) {
+	ctx := t.Context()
+	s, table := named(t)
+	old := program060(t, db(), table)
+	tx, err := db().BeginTx(ctx, nil)
+	must(t, err)
+	_, err = tx.ExecContext(ctx, old.sql["create"], "a", "1", 1, "spends", nil, 1, false, 0, "", "", int16(saga.Active), nil, nil, nil)
+	must(t, err)
+	claimed := make(chan error, 1)
+	go func() {
+		for {
+			_, err := s.Claim(ctx, saga.ClaimSpec{Owner: "e", Lease: time.Minute, N: 1, Sagas: map[string]uint64{"a": 2},
+				Limits: []saga.Limit{{Name: "one", Slots: 1}}, Limited: map[string]map[string]string{"a": {"spends": "one"}}})
+			if err == nil || !strings.Contains(err.Error(), "lock timeout") { // or it asks again, as an engine does
+				claimed <- err
+				return
+			}
+		}
+	}()
+	select {
+	case err := <-claimed:
+		t.Fatalf("claimed beside it: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	must(t, tx.Commit())
+	must(t, <-claimed)
+	if r, ok, err := s.Get(ctx, "a", "1"); !ok || err != nil || r.SagaVersion != 2 {
+		t.Fatalf("%+v %v %v", r, ok, err)
+	}
+}
+
+// Engines whose sagas differ find different runs for one free slot at once,
+// and one of them gets it.
+func TestSlotsAtOnce(t *testing.T) {
+	ctx := t.Context()
+	s := open(t)
+	limit := saga.Limit{Name: "one", Slots: 1}
+	const sagas, runs = 6, 40
+	var held atomic.Int32
+	var wg sync.WaitGroup
+	for e := range sagas {
+		name := fmt.Sprint("s", e)
+		for i := range runs {
+			_, _, err := s.Create(ctx, saga.Record{Saga: name, ID: fmt.Sprint(i), Limit: limit.Name, Since: time.Now()})
+			must(t, err)
+		}
+		wg.Go(func() {
+			for done, start := 0, time.Now(); done < runs; {
+				got, err := claim(ctx, s, name, map[string]uint64{name: 0}, time.Minute, 1, limit)
+				if err != nil || time.Since(start) > time.Minute {
+					t.Errorf("%s: %d done, %v", name, done, err)
+					return
+				}
+				for _, r := range got {
+					if n := held.Add(1); n > 1 {
+						t.Errorf("%d have the one slot", n)
+					}
+					time.Sleep(time.Millisecond)
+					held.Add(-1) // before the save that gives it back
+					r.Owner, r.Limit, r.Status = "", "", saga.Done
+					if _, err := s.Save(ctx, r); err != nil {
+						t.Error(err)
+						return
+					}
+					done++
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// The first claim with a limit waits for the table for a moment at a time, or
+// for a run: whoever writes to the table waits behind it, and the renewals of
+// every engine must get through.
+func TestTheFirstClaimKeepsNoOneWaiting(t *testing.T) {
+	for name, lock := range map[string]string{
+		"behind a writer": `UPDATE "%s" SET data = NULL WHERE id = 'held'`,
+		"behind a run":    `SELECT FROM "%s" WHERE id = 'held' FOR UPDATE`,
+		"behind a VACUUM": `LOCK TABLE "%s" IN SHARE UPDATE EXCLUSIVE MODE`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			s, table := named(t)
+			for _, id := range []string{"at work", "held"} {
+				_, _, err := s.Create(ctx, saga.Record{Saga: "a", ID: id, State: "s", Wake: time.Now()})
+				must(t, err)
+			}
+			got, err := claim(ctx, s, "old", map[string]uint64{"a": 0}, time.Minute, 1)
+			if err != nil || len(got) != 1 {
+				t.Fatalf("%q %v", names(got), err)
+			}
+			tx, err := db().BeginTx(ctx, nil)
+			must(t, err)
+			defer func() { _ = tx.Rollback() }()
+			_, err = tx.ExecContext(ctx, fmt.Sprintf(lock, table))
+			must(t, err)
+			var asked time.Time
+			claimed := make(chan error, 1)
+			go func() {
+				asked = time.Now()
+				_, err := s.Claim(ctx, saga.ClaimSpec{Owner: "new", Lease: time.Minute, N: 1, Sagas: map[string]uint64{"a": 1},
+					Limits: []saga.Limit{{Name: "one", Slots: 1}}, Limited: map[string]map[string]string{"a": {"s": "one"}}})
+				claimed <- err
+			}()
+			time.Sleep(100 * time.Millisecond)
+			start := time.Now()
+			must(t, s.Renew(ctx, "a", got[0].ID, got[0].Epoch, time.Minute))
+			if took := time.Since(start); took > 5*time.Second {
+				t.Errorf("a renewal took %v", took)
+			}
+			if err := <-claimed; err == nil || !strings.Contains(err.Error(), "lock timeout") {
+				t.Fatalf("the claim: %v", err)
+			}
+			// An autovacuum gives way to whoever has waited for this long.
+			if took := time.Since(asked); took < time.Second {
+				t.Errorf("the claim waited for %v, less than deadlock_timeout", took)
+			}
+			if r, _, err := s.Get(ctx, "a", got[0].ID); err != nil || r.SagaVersion != 0 {
+				t.Fatalf("taken by a claim that failed: %+v %v", r, err)
+			}
+		})
+	}
+}
+
+// Nor does a claim wait longer for a connection.
+func TestAClaimWithNoConnection(t *testing.T) {
+	cfg, err := pgx.ParseConfig(dsn)
+	must(t, err)
+	pool := stdlib.OpenDB(*cfg)
+	t.Cleanup(func() { _ = pool.Close() })
+	pool.SetMaxOpenConns(1)
+	s, err := postgres.NewStore(pool, fmt.Sprintf("sagas_%d", tables.Add(1)))
+	must(t, err)
+	must(t, s.Migrate(t.Context()))
+	conn, err := pool.Conn(t.Context())
+	must(t, err)
+	defer func() { _ = conn.Close() }()
+	for name, limits := range map[string][]saga.Limit{"no limit": nil, "a limit": {{Name: "one", Slots: 1}}} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			if got, err := claim(ctx, s, "e", map[string]uint64{"a": 0}, 400*time.Millisecond, 1, limits...); !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+				t.Fatalf("claimed %q, %v", names(got), err)
+			}
+		})
+	}
+}
+
+// later holds back each statement that has text in it.
+type later struct {
+	text string
+	by   time.Duration
+}
+
+func (l later) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(q.SQL, l.text) {
+		time.Sleep(l.by)
+	}
+	return ctx
+}
+
+func (later) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// A Spacing that goes by as a claim is made, too late for it, has the engine
+// ask again at once, and not at its tick.
+func TestASpacingThatEndsInAClaim(t *testing.T) {
+	ctx := t.Context()
+	cfg, err := pgx.ParseConfig(dsn)
+	must(t, err)
+	cfg.Tracer = later{"ceil(min(", 500 * time.Millisecond}
+	pool := stdlib.OpenDB(*cfg)
+	t.Cleanup(func() { _ = pool.Close() })
+	s, err := postgres.NewStore(pool, fmt.Sprintf("sagas_%d", tables.Add(1)))
+	must(t, err)
+	must(t, s.Migrate(ctx))
+	for _, id := range []string{"1", "2"} {
+		_, _, err := s.Create(ctx, saga.Record{Saga: "a", ID: id, Limit: "one", Since: time.Now()})
+		must(t, err)
+	}
+	spec := saga.ClaimSpec{Owner: "e", Lease: time.Minute, N: 2, Sagas: map[string]uint64{"a": 0}, Limits: []saga.Limit{{Name: "one", Slots: 2, Spacing: 400 * time.Millisecond}}}
+	if got, err := s.Claim(ctx, spec); err != nil || len(got.Runs) != 1 || got.Again <= 0 || got.Again > time.Millisecond {
+		t.Fatalf("claimed %q, again in %v: %v", names(got.Runs), got.Again, err)
+	}
+	if got, err := s.Claim(ctx, spec); err != nil || len(got.Runs) != 1 || got.Again != 0 {
+		t.Fatalf("claimed %q, again in %v: %v", names(got.Runs), got.Again, err)
+	}
+}
+
+// A claim takes the runs after those that other claims hold, however many they
+// hold; and says that there may be more, if it has only some of those it asked
+// for.
+func TestAClaimPastOthers(t *testing.T) {
+	for name, limits := range map[string][]saga.Limit{"no limit": nil, "a limit": {{Name: "one", Slots: 1, Spacing: time.Hour}}} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			s, table := named(t)
+			for i := range 100 {
+				_, _, err := s.Create(ctx, saga.Record{Saga: "a", ID: fmt.Sprintf("%02d", i), Wake: time.UnixMilli(int64(i))})
+				must(t, err)
+			}
+			tx, err := db().BeginTx(ctx, nil)
+			must(t, err)
+			defer func() { _ = tx.Rollback() }()
+			_, err = tx.ExecContext(ctx, `SELECT FROM "`+table+`" WHERE id BETWEEN '01' AND '40' FOR UPDATE`)
+			must(t, err)
+			spec := saga.ClaimSpec{Owner: "e", Lease: time.Minute, N: 2, Sagas: map[string]uint64{"a": 0}, Limits: limits}
+			for _, want := range []struct {
+				runs []string
+				more bool
+			}{{[]string{"00"}, true}, {[]string{"41", "42"}, false}, {[]string{"43", "44"}, false}} {
+				if got, err := s.Claim(ctx, spec); err != nil || !slices.Equal(names(got.Runs), want.runs) || (got.Again > 0) != want.more {
+					t.Fatalf("claimed %q, again in %v: %v; want %+v", names(got.Runs), got.Again, err, want)
+				}
+			}
+			spec.N = 100 // all that are left, and those held are none of them
+			if got, err := s.Claim(ctx, spec); err != nil || len(got.Runs) != 55 || got.Again != 0 {
+				t.Fatalf("claimed %d, again in %v: %v", len(got.Runs), got.Again, err)
+			}
+		})
+	}
+}
+
+// A slot goes to the first in line whose run no one holds, however many are
+// held before it.
+func TestASlotPastOthers(t *testing.T) {
+	ctx := t.Context()
+	s, table := named(t)
+	for i := range 40 {
+		_, _, err := s.Create(ctx, saga.Record{Saga: string(rune('a' + i%2)), ID: fmt.Sprintf("%02d", i), Limit: "one", Since: time.UnixMilli(int64(i))})
+		must(t, err)
+	}
+	both := map[string]uint64{"a": 0, "b": 0}
+	for _, tc := range []struct {
+		held string // and those before it
+		want []string
+	}{{"00", []string{"01", "02"}}, {"30", []string{"31", "32"}}, {"38", []string{"39"}}, {"39", nil}} {
+		for _, limits := range [][]saga.Limit{{{Name: "one", Slots: 2}}, {{Name: "two", Slots: 1}}} { // its own, or one the claim does not know
+			tx, err := db().BeginTx(ctx, nil)
+			must(t, err)
+			defer func() { _ = tx.Rollback() }()
+			_, err = tx.ExecContext(ctx, `SELECT FROM "`+table+`" WHERE id <= $1 FOR UPDATE`, tc.held)
+			must(t, err)
+			got, err := claim(ctx, s, "e", both, time.Minute, 2, limits...)
+			if err != nil || !slices.Equal(names(got), tc.want) {
+				t.Fatalf("with %s held, %+v: claimed %q %v, want %q", tc.held, limits, names(got), err, tc.want)
+			}
+			must(t, tx.Rollback())
+			_, err = db().ExecContext(ctx, `UPDATE "`+table+`" SET owner = '', lease_until = NULL, limited = 'one', wake = NULL, noted = revision - epoch - last_seq`)
+			must(t, err)
+		}
+	}
+}
+
+// A renewal that has waited past the end of its lease does not take its slot
+// back; and one that is made in time, and is yet to be written as the lease it
+// renews ends, keeps the slot.
+func TestARenewalAsItsLeaseEnds(t *testing.T) {
+	limit := saga.Limit{Name: "one", Slots: 1}
+	begin := func(t *testing.T) (s *postgres.Store, table string, has saga.Record) {
+		s, table = named(t)
+		for _, id := range []string{"has", "waits"} {
+			_, _, err := s.Create(t.Context(), saga.Record{Saga: "a", ID: id, Limit: limit.Name, Since: time.Now()})
+			must(t, err)
+		}
+		got, err := claim(t.Context(), s, "e", map[string]uint64{"a": 0}, 500*time.Millisecond, 1, limit)
+		if err != nil || len(got) != 1 || got[0].ID != "has" {
+			t.Fatalf("%q %v", names(got), err)
+		}
+		return s, table, got[0]
+	}
+	for name, lock := range map[string]string{
+		"behind the table": `LOCK TABLE "%s" IN SHARE ROW EXCLUSIVE MODE`,
+		"behind the limit": `SELECT FROM "%s$limits" FOR UPDATE`,
+		"behind the run":   `SELECT FROM "%s" WHERE id = 'has' FOR UPDATE`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			s, table, has := begin(t)
+			tx, err := db().BeginTx(ctx, nil)
+			must(t, err)
+			defer func() { _ = tx.Rollback() }()
+			_, err = tx.ExecContext(ctx, fmt.Sprintf(lock, table))
+			must(t, err)
+			renewed := make(chan error, 1)
+			go func() { renewed <- s.Renew(ctx, "a", "has", has.Epoch, time.Minute) }()
+			time.Sleep(time.Second)
+			must(t, tx.Commit())
+			err = <-renewed
+			got, claimErr := claim(ctx, s, "e", map[string]uint64{"a": 0}, time.Minute, 1, limit)
+			must(t, claimErr)
+			if kept := err == nil; !kept && !errors.Is(err, saga.ErrLost) || kept == (len(got) == 1) {
+				t.Fatalf("renewed: %v, and then claimed %q", err, names(got))
+			}
+			if name != "behind the run" && err == nil {
+				t.Fatal("renewed, its lease ended")
+			}
+		})
+	}
+	t.Run("yet to be written", func(t *testing.T) {
+		ctx := t.Context()
+		s, table, has := begin(t)
+		for _, stmt := range []string{
+			`CREATE FUNCTION "%s$slow"() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(1); RETURN NEW; END $$`,
+			`CREATE TRIGGER slow BEFORE UPDATE ON "%[1]s" FOR EACH ROW WHEN (NEW.epoch = OLD.epoch) EXECUTE FUNCTION "%[1]s$slow"()`,
+		} {
+			_, err := db().ExecContext(ctx, fmt.Sprintf(stmt, table))
+			must(t, err)
+		}
+		renewed := make(chan error, 1)
+		go func() { renewed <- s.Renew(ctx, "a", "has", has.Epoch, time.Minute) }()
+		time.Sleep(700 * time.Millisecond)
+		got, err := claim(ctx, s, "e", map[string]uint64{"a": 0}, time.Minute, 1, limit)
+		must(t, err)
+		if err := <-renewed; err != nil || len(got) != 0 {
+			t.Fatalf("renewed: %v, and claimed %q meanwhile", err, names(got))
+		}
+	})
+}
+
+// A claim waits for others no longer than half its lease, and claims nothing
+// then: with a limit's row locked, and with the table.
+func TestAClaimWaitsNoLongerThanItsLease(t *testing.T) {
+	limit := saga.Limit{Name: "one", Slots: 1}
+	for name, tc := range map[string]struct {
+		lock   string
+		limits []saga.Limit
+	}{
+		"for a limit":              {`SELECT 1 FROM "%s$limits" FOR UPDATE`, []saga.Limit{limit}},
+		"for the table":            {`LOCK TABLE "%s" IN SHARE ROW EXCLUSIVE MODE`, nil},
+		"for the table, and met":   {`LOCK TABLE "%s" IN SHARE ROW EXCLUSIVE MODE`, []saga.Limit{limit}},
+		"for the table, and unmet": {`LOCK TABLE "%s" IN SHARE ROW EXCLUSIVE MODE`, []saga.Limit{{Name: "two", Slots: 1}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			s, table := named(t)
+			_, _, err := s.Create(ctx, saga.Record{Saga: "a", ID: "1", Wake: time.Now()})
+			must(t, err)
+			_, err = claim(ctx, s, "e", map[string]uint64{"none": 0}, time.Minute, 1, limit) // meets it
+			must(t, err)
+			tx, err := db().BeginTx(ctx, nil)
+			must(t, err)
+			defer func() { _ = tx.Rollback() }()
+			_, err = tx.ExecContext(ctx, fmt.Sprintf(tc.lock, table))
+			must(t, err)
+			start := time.Now()
+			got, err := claim(ctx, s, "e", map[string]uint64{"a": 0}, 400*time.Millisecond, 1, tc.limits...)
+			if took := time.Since(start); err == nil || errors.Is(err, context.DeadlineExceeded) == (name == "for the table, and unmet") || took > 10*time.Second {
+				t.Fatalf("after %v, claimed %q, %v", took, names(got), err)
+			}
+			must(t, tx.Rollback())
+			if r, _, err := s.Get(ctx, "a", "1"); err != nil || r.Owner != "" {
+				t.Fatalf("%+v %v", r, err)
+			}
+			got, err = claim(ctx, s, "e", map[string]uint64{"a": 0}, time.Minute, 1, tc.limits...)
+			if err != nil || len(got) != 1 {
+				t.Fatalf("with no lock, claimed %q, %v", names(got), err)
+			}
+		})
+	}
+}
+
+// A program that vanishes in the middle of a claim, its locks taken, holds up
+// the others no longer than half its lease: the server lets them go.
+func TestAClaimThatVanishes(t *testing.T) {
+	limit := saga.Limit{Name: "one", Slots: 1}
+	for name, tc := range map[string]struct {
+		met  bool
+		text string // of the statement whose answer does not come
+	}{
+		"with the limit's row": {true, "ORDER BY l.name FOR UPDATE"},
+		"with the table":       {false, "LOCK TABLE"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			s, table := named(t)
+			if tc.met {
+				_, err := claim(ctx, s, "e", map[string]uint64{"none": 0}, time.Minute, 1, limit)
+				must(t, err)
+			}
+			_, _, err := s.Create(ctx, saga.Record{Saga: "a", ID: "1", Wake: time.Now()})
+			must(t, err)
+			cfg, err := pgx.ParseConfig(dsn)
+			must(t, err)
+			cfg.DefaultQueryExecMode = pgx.QueryExecModeExec // a statement's text goes with it
+			gone := make(chan struct{})
+			dial := cfg.DialFunc
+			cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				select {
+				case <-gone:
+					return nil, errors.New("the network is gone")
+				default:
+				}
+				conn, err := dial(ctx, network, addr)
+				if err == nil {
+					t.Cleanup(func() { _ = conn.Close() })
+				}
+				return &vanishing{Conn: conn, text: []byte(tc.text), gone: gone, given: make(chan struct{})}, err
+			}
+			pool := stdlib.OpenDB(*cfg)
+			t.Cleanup(func() { _ = pool.Close() })
+			vanishes, err := postgres.NewStore(pool, table)
+			must(t, err)
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				if got, err := claim(ctx, vanishes, "gone", map[string]uint64{"a": 0}, 4*time.Second, 1, limit); err == nil {
+					t.Errorf("claimed %q with no answer", names(got))
+				}
+			})
+			<-gone
+			start := time.Now()
+			time.Sleep(100 * time.Millisecond) // the server has the statement by now
+			if got, err := claim(ctx, s, "e", map[string]uint64{"a": 0}, 400*time.Millisecond, 1, limit); err == nil {
+				t.Fatalf("claimed %q beside it", names(got))
+			}
+			for {
+				got, err := claim(ctx, s, "e", map[string]uint64{"a": 0}, time.Minute, 1, limit)
+				if err == nil && len(got) == 1 {
+					break
+				}
+				if time.Since(start) > 20*time.Second {
+					t.Fatalf("claimed %q, %v, long after it vanished", names(got), err)
+				}
+			}
+			wg.Wait()
+		})
+	}
+}
+
+// vanishing is a connection that is cut as a statement with text in it goes
+// by: the server gets that, its answer is lost, and neither end is told that
+// the other is gone.
+type vanishing struct {
+	net.Conn
+	text  []byte
+	gone  chan struct{}
+	given chan struct{} // closed as the client gives up
+	once  sync.Once
+}
+
+func (v *vanishing) Write(b []byte) (int, error) {
+	select {
+	case <-v.gone:
+		return len(b), nil
+	default:
+	}
+	if bytes.Contains(b, v.text) {
+		defer close(v.gone)
+	}
+	return v.Conn.Write(b)
+}
+
+func (v *vanishing) Read(b []byte) (int, error) {
+	select {
+	case <-v.gone:
+		<-v.given
+		return 0, os.ErrDeadlineExceeded
+	default:
+		return v.Conn.Read(b)
+	}
+}
+
+func (v *vanishing) SetDeadline(t time.Time) error {
+	select {
+	case <-v.gone:
+		v.once.Do(func() { close(v.given) })
+		return nil
+	default:
+		return v.Conn.SetDeadline(t)
+	}
+}
+
+func (*vanishing) Close() error { return nil }
+
+// A limit whose last slot was given by a clock since set back gives the next
+// one; its Spacing is kept all the same if that was within it.
+func TestAClockSetBack(t *testing.T) {
+	for name, tc := range map[string]struct {
+		ahead time.Duration
+		runs  int
+	}{
+		"by an hour":   {time.Hour, 1},
+		"by a moment":  {time.Second, 0},
+		"not set back": {-time.Minute, 0},
+		"long ago":     {-time.Hour, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			s, table := named(t)
+			spaced := saga.Limit{Name: "spaced", Slots: 1, Spacing: 10 * time.Minute}
+			_, _, err := s.Create(ctx, saga.Record{Saga: "a", ID: "1", Limit: "spaced", Since: time.Now()})
+			must(t, err)
+			_, err = db().ExecContext(ctx, `UPDATE "`+table+`$limits" SET given = now() + $1::bigint * interval '1 second'`, int64(tc.ahead.Seconds()))
+			must(t, err)
+			got, err := s.Claim(ctx, saga.ClaimSpec{Owner: "e", Lease: time.Minute, N: 1, Sagas: map[string]uint64{"a": 0}, Limits: []saga.Limit{spaced}})
+			must(t, err)
+			if len(got.Runs) != tc.runs || (got.Again > 0) != (tc.runs == 0) || got.Again > 2*spaced.Spacing {
+				t.Fatalf("claimed %q, again in %v", names(got.Runs), got.Again)
+			}
+		})
+	}
+}
+
+// everything asks s each thing a store does, of a run that waits for a slot
+// and of one that does not.
+func everything(t *testing.T, s saga.Store) {
+	t.Helper()
+	ctx := t.Context()
+	limit := saga.Limit{Name: "one", Slots: 2, Spacing: time.Hour}
+	spec := saga.ClaimSpec{Owner: "e", Lease: time.Minute, N: 10, Sagas: map[string]uint64{"a": 2}, Limits: []saga.Limit{limit},
+		Limited: map[string]map[string]string{"a": {"spends": "one"}}}
+	for _, r := range []saga.Record{
+		{Saga: "a", ID: "1", State: "spends", Limit: "one", Since: time.Now()},
+		{Saga: "a", ID: "2", State: "spends", Limit: "one", Since: time.Now()},
+		{Saga: "a", ID: "3", State: "rests", Wake: time.Now().Add(time.Hour)},
+	} {
+		_, created, err := s.Create(ctx, r)
+		if must(t, err); !created {
+			t.Fatal("not created")
+		}
+	}
+	must(t, s.Signal(ctx, "a", "3", saga.Signal{Event: "x", Payload: []byte("y")}))
+	got, err := s.Claim(ctx, spec)
+	must(t, err)
+	if ids := slices.Sorted(slices.Values(names(got.Runs))); !slices.Equal(ids, []string{"1", "3"}) || got.Again <= 0 {
+		t.Fatalf("claimed %q, again in %v", ids, got.Again)
+	}
+	for _, r := range got.Runs {
+		must(t, s.Renew(ctx, "a", r.ID, r.Epoch, time.Minute))
+		r.Owner, r.Status, r.Limit = "", saga.Stuck, ""
+		_, err := s.Save(ctx, r)
+		must(t, err)
+		must(t, s.Resume(ctx, "a", r.ID))
+	}
+	if got, err = s.Claim(ctx, spec); err != nil || len(got.Runs) != 2 {
+		t.Fatalf("resumed, claimed %q %v", names(got.Runs), err)
+	}
+	if all, err := s.List(ctx, "a"); err != nil || len(all) != 3 {
+		t.Fatalf("%q %v", names(all), err)
+	}
+}
+
+// A store's table may have any name that NewStore takes: those its queries
+// give to what they read are not among them.
+func TestAnyName(t *testing.T) {
+	for _, name := range []string{
+		"versions", "known", "free", "found", "priorities", "taken", "claimed", "gave", "named", "met", "run", "added", "up",
+		"c", "e", "f", "h", "k", "l", "p", "r", "s", "u", "v", "w", "select", "excluded", "new", "given", "limited",
+	} {
+		t.Run(name, func(t *testing.T) {
+			// In a schema of its own, as another test's table may have the name.
+			schema := fmt.Sprintf("schema_%d", tables.Add(1))
+			_, err := db().ExecContext(t.Context(), `CREATE SCHEMA "`+schema+`"`)
+			must(t, err)
+			cfg, err := pgx.ParseConfig(dsn)
+			must(t, err)
+			cfg.RuntimeParams["search_path"] = schema
+			pool := stdlib.OpenDB(*cfg)
+			t.Cleanup(func() { _ = pool.Close() })
+			s, err := postgres.NewStore(pool, name)
+			must(t, err)
+			must(t, s.Migrate(t.Context()))
+			everything(t, s)
+		})
+	}
+}
+
+// A run signalled by a clock since set back is due all the same.
+func TestASignalFromAhead(t *testing.T) {
+	ctx := t.Context()
+	s, table := named(t)
+	for _, r := range []saga.Record{{Saga: "a", ID: "waits"}, {Saga: "a", ID: "due", Wake: time.Now()}, {Saga: "a", ID: "timed", Wake: time.Now().Add(time.Hour)}} {
+		_, _, err := s.Create(ctx, r)
+		must(t, err)
+	}
+	must(t, s.Signal(ctx, "a", "waits", saga.Signal{Event: "x"}))
+	_, err := db().ExecContext(ctx, `UPDATE "`+table+`" SET since = since + interval '1 hour', updated_at = updated_at + interval '1 hour'
+WHERE id = 'waits'`)
+	must(t, err)
+	got, err := claim(ctx, s, "e", map[string]uint64{"a": 0}, time.Minute, 10)
+	if err != nil || !slices.Equal(names(got), []string{"due", "waits"}) {
+		t.Fatalf("claimed %q %v", names(got), err)
+	}
+}
+
+// A program whose role neither made the tables nor owns them begins runs on
+// v0.6.0's grants, when the tables were migrated under it, and does the rest
+// on those the README lists.
+func TestAnotherRole(t *testing.T) {
+	ctx := t.Context()
+	table := fmt.Sprintf("sagas_%d", tables.Add(1))
+	role := table + "_role"
+	old := program060(t, db(), table)
+	_, err := db().ExecContext(ctx, old.sql["schema"])
+	must(t, err)
+	for _, stmt := range []string{
+		`CREATE ROLE "%[2]s" LOGIN PASSWORD 'app'`,
+		`GRANT SELECT, INSERT, UPDATE ON "%[1]s" TO "%[2]s"`,
+		`GRANT SELECT ON "%[1]s_schema" TO "%[2]s"`,
+	} {
+		_, err := db().ExecContext(ctx, fmt.Sprintf(stmt, table, role))
+		must(t, err)
+	}
+	cfg, err := pgx.ParseConfig(dsn)
+	must(t, err)
+	cfg.User, cfg.Password = role, "app"
+	app := stdlib.OpenDB(*cfg)
+	t.Cleanup(func() { _ = app.Close() })
+	old.db = app
+	must(t, old.create(ctx, "b", "before", "rests", 1, time.Now()))
+	on(t, table) // migrates
+	must(t, old.create(ctx, "b", "after", "rests", 1, time.Now()))
+	if _, err := app.ExecContext(ctx, fmt.Sprintf(`SELECT states FROM "%s$sagas"`, table)); err == nil {
+		t.Fatal("a role with no grant reads the limits of states")
+	}
+	if got, err := old.ids(old.claim(ctx, 1, 2)); err != nil || len(got) == 0 {
+		t.Fatalf("v0.6.0 claimed %q %v", got, err)
+	}
+	_, err = db().ExecContext(ctx, fmt.Sprintf(`GRANT SELECT, INSERT, UPDATE ON "%[1]s$limits", "%[1]s$sagas" TO "%[2]s"`, table, role))
+	must(t, err)
+	s, err := postgres.NewStore(app, table)
+	must(t, err)
+	must(t, s.Migrate(ctx))
+	everything(t, s)
+}
+
+// A run is begun, and raised, by a session that finds no table by its name
+// alone, as one that restores a dump does not.
+func TestNoSearchPath(t *testing.T) {
+	ctx := t.Context()
+	s, table := named(t)
+	_, err := s.Claim(ctx, saga.ClaimSpec{Owner: "e", Lease: time.Minute, N: 1, Sagas: map[string]uint64{"a": 2}, Limits: []saga.Limit{{Name: "one", Slots: 1}},
+		Limited: map[string]map[string]string{"a": {"spends": "one"}}})
+	must(t, err)
+	conn, err := db().Conn(ctx)
+	must(t, err)
+	defer func() { _ = conn.Close() }()
+	var schema string
+	must(t, conn.QueryRowContext(ctx, `SELECT current_schema()`).Scan(&schema))
+	_, err = conn.ExecContext(ctx, `SET search_path = ''`)
+	must(t, err)
+	defer func() { _, _ = conn.ExecContext(ctx, `RESET search_path`) }()
+	for _, name := range []string{"a", "b"} {
+		_, err = conn.ExecContext(ctx, `INSERT INTO "`+schema+`"."`+table+`" (saga, id, saga_version, state, visit, effect_done, attempts,
+	error, cause, status, owner, epoch, seen, inbox, last_seq, revision, created_at, updated_at)
+VALUES ($1, '1', 1, 's', 1, FALSE, 0, '', '', 0, '', 0, 0, '[]', 0, 1, now(), now())`, name)
+		must(t, err)
+	}
+	for name, want := range map[string]uint64{"a": 2, "b": 1} {
+		if r, ok, err := s.Get(ctx, name, "1"); !ok || err != nil || r.SagaVersion != want {
+			t.Fatalf("%+v %v %v, want version %d", r, ok, err, want)
+		}
+	}
+}
+
+// Stores whose names are another's with more to it share a database.
+func TestStoresSideBySide(t *testing.T) {
+	ctx := t.Context()
+	name := fmt.Sprintf("sagas_%d", tables.Add(1))
+	for _, n := range []string{name + "_sagas", name, name + "_limits", name + "_slots", name + "_held", name + "_raise"} {
+		s, err := postgres.NewStore(db(), n)
+		must(t, err)
+		must(t, s.Migrate(ctx))
+	}
+}
+
+// With tens of thousands of runs that wait, for a slot, a timer or their
+// turn, no claim reads the table through: each reads by its index what it
+// takes. A run of the highest priority is the first all the same.
+func TestClaimsReadByTheIndex(t *testing.T) {
+	ctx := t.Context()
+	cfg, err := pgx.ParseConfig(dsn)
+	must(t, err)
+	var asked traced
+	cfg.Tracer = &asked
+	pool := stdlib.OpenDB(*cfg)
+	t.Cleanup(func() { _ = pool.Close() })
+	name := fmt.Sprintf("sagas_%d", tables.Add(1))
+	s, err := postgres.NewStore(pool, name)
+	must(t, err)
+	must(t, s.Migrate(ctx))
+	for _, runs := range []string{
+		`'slot', 0, 'limit', NULL::timestamptz, now() - interval '1 hour'`,
+		`'turn', -1, '', now() - interval '1 hour', now() - interval '1 hour'`,
+		`'timer', 0, '', now() + interval '1 hour', now() + interval '1 hour'`,
+		// Their effects fail: they keep their places, and are not due.
+		`'failing', 0, '', now() + interval '1 hour', now() - interval '2 hours'`,
+	} {
+		_, err := pool.ExecContext(ctx, `INSERT INTO "`+name+`" (saga, id, saga_version, state, visit, effect_done, attempts,
+	error, cause, status, owner, epoch, seen, inbox, last_seq, revision, created_at, updated_at, data, priority, limited, wake, since, noted)
+SELECT 'a', c.kind || n, 0, 's', 1, FALSE, 0, '', '', 0, '', 0, 0, '[]', 0, 1, now(), now(), 'data', c.priority, c.limited, c.wake, c.since, 1
+FROM generate_series(1, 20000) n, (VALUES (`+runs+`)) AS c (kind, priority, limited, wake, since)`)
+		must(t, err)
+	}
+	_, err = pool.ExecContext(ctx, `ANALYZE "`+name+`"`)
+	must(t, err)
+	limit := saga.Limit{Name: "limit", Slots: 3, Spacing: time.Hour}
+	if _, err := claim(ctx, s, "e0", map[string]uint64{"none": 0}, time.Minute, 1, limit); err != nil { // meets it
+		t.Fatal(err)
+	}
+	if _, _, err := s.Create(ctx, saga.Record{Saga: "a", ID: "first", Priority: saga.Highest, Wake: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	asked.queries = nil
+	start := time.Now()
+	got, err := claim(ctx, s, "e", map[string]uint64{"a": 0, "b": 0}, time.Minute, 10, limit)
+	took := time.Since(start)
+	if err != nil || len(got) != 10 || got[0].ID != "first" || got[1].Limit != "limit" || got[2].Priority != saga.Low {
+		t.Fatalf("%q %v", names(got), err)
+	}
+	if _, err := claim(ctx, s, "e", map[string]uint64{"a": 0}, time.Minute, 10); err != nil { // under no limit
+		t.Fatal(err)
+	}
+	for _, q := range asked.queries {
+		if !strings.Contains(q.SQL, name) {
+			continue // BEGIN, COMMIT
+		}
+		rows, err := pool.QueryContext(ctx, `EXPLAIN `+q.SQL, q.Args...)
+		must(t, err)
+		var plan strings.Builder
+		for rows.Next() {
+			var line string
+			must(t, rows.Scan(&line))
+			plan.WriteString(line + "\n")
+		}
+		must(t, rows.Err())
+		if strings.Contains(plan.String(), "Seq Scan on "+name+" ") {
+			t.Errorf("a claim reads the table through:\n%s\n%s", q.SQL, &plan)
+		}
+	}
+	t.Logf("a claim took %v, of %d statements", took, len(asked.queries))
+}
+
+// traced keeps the statements a connection is asked.
+type traced struct{ queries []pgx.TraceQueryStartData }
+
+func (tr *traced) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
+	tr.queries = append(tr.queries, q)
+	return ctx
+}
+
+func (*traced) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
 // An effect's error is kept, whatever its code wrote; PostgreSQL text takes
 // no NUL and only UTF-8.
@@ -360,7 +1147,7 @@ func TestAnyErrorIsKept(t *testing.T) {
 	if _, _, err := s.Create(ctx, saga.Record{Saga: "a", ID: "1", Wake: time.Now(), Error: "\x00"}); err != nil {
 		t.Fatal(err)
 	}
-	got, err := s.Claim(ctx, "e", map[string]uint64{"a": 0}, time.Minute, 1)
+	got, err := claim(ctx, s, "e", map[string]uint64{"a": 0}, time.Minute, 1)
 	if err != nil || len(got) != 1 {
 		t.Fatalf("%v %v", got, err)
 	}
@@ -374,6 +1161,15 @@ func TestAnyErrorIsKept(t *testing.T) {
 // A table may be named as SQL names a keyword, and programs that start at
 // once may each create it.
 func TestTables(t *testing.T) {
+	t.Run("dropped", func(t *testing.T) {
+		s, table := named(t)
+		_, err := db().ExecContext(t.Context(), fmt.Sprintf(`DROP TABLE "%[1]s", "%[1]s_schema", "%[1]s$limits", "%[1]s$sagas"`, table))
+		must(t, err)
+		must(t, s.Migrate(t.Context())) // though the trigger's function is there still
+		if _, created, err := s.Create(t.Context(), saga.Record{Saga: "a", ID: "1"}); err != nil || !created {
+			t.Fatal(created, err)
+		}
+	})
 	ctx := t.Context()
 	s, err := postgres.NewStore(db(), "order")
 	if err != nil {
@@ -423,7 +1219,7 @@ func TestSignalsWhileSaving(t *testing.T) {
 	if _, _, err := s.Create(ctx, saga.Record{Saga: "a", ID: "1", Wake: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
-	got, err := s.Claim(ctx, "e", map[string]uint64{"a": 0}, time.Minute, 1)
+	got, err := claim(ctx, s, "e", map[string]uint64{"a": 0}, time.Minute, 1)
 	if err != nil || len(got) != 1 {
 		t.Fatalf("%v %v", got, err)
 	}
@@ -541,7 +1337,7 @@ func TestOrder(t *testing.T) {
 	if err != nil || !slices.Equal(ids(list), want) {
 		t.Fatalf("list %v, %v", ids(list), err)
 	}
-	claimed, err := s.Claim(ctx, "e", map[string]uint64{"a": 0}, time.Minute, 2)
+	claimed, err := claim(ctx, s, "e", map[string]uint64{"a": 0}, time.Minute, 2)
 	if err != nil || !slices.Equal(ids(claimed), want[:2]) {
 		t.Fatalf("claim %v, %v", ids(claimed), err)
 	}
@@ -558,7 +1354,7 @@ func TestTakenSignalsMakeNothingDue(t *testing.T) {
 	if err := s.Signal(ctx, "a", "1", saga.Signal{Event: "x"}); err != nil {
 		t.Fatal(err)
 	}
-	got, err := s.Claim(ctx, "e", map[string]uint64{"a": 0}, time.Minute, 1)
+	got, err := claim(ctx, s, "e", map[string]uint64{"a": 0}, time.Minute, 1)
 	if err != nil || len(got) != 1 {
 		t.Fatalf("%v %v", got, err)
 	}
@@ -567,7 +1363,7 @@ func TestTakenSignalsMakeNothingDue(t *testing.T) {
 	if _, err := s.Save(ctx, r); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := s.Claim(ctx, "e", map[string]uint64{"a": 0}, time.Minute, 1); err != nil || len(got) != 0 {
+	if got, err := claim(ctx, s, "e", map[string]uint64{"a": 0}, time.Minute, 1); err != nil || len(got) != 0 {
 		t.Fatalf("claimed with nothing waiting: %v %v", got, err)
 	}
 }
@@ -640,4 +1436,10 @@ func TestASignalThatLosesToAFullInbox(t *testing.T) {
 	if r, _, _ := s.Get(ctx, "a", "1"); len(r.Inbox) != saga.MaxInbox {
 		t.Fatalf("inbox of %d", len(r.Inbox))
 	}
+}
+
+// claim asks s for up to n runs of sagas, under limits, each for ttl.
+func claim(ctx context.Context, s saga.Store, owner string, sagas map[string]uint64, ttl time.Duration, n int, limits ...saga.Limit) ([]saga.Record, error) {
+	got, err := s.Claim(ctx, saga.ClaimSpec{Owner: owner, Lease: ttl, N: n, Sagas: sagas, Limits: limits})
+	return got.Runs, err
 }

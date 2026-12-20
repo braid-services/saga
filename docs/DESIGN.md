@@ -28,7 +28,8 @@ to that. This file says why each part is as it is.
   began, signalled or worked on it, and an engine claims only the runs its
   version reaches: the old program leaves alone what the new one has
   touched, and the new one takes up the old one's runs as they are. Raise
-  it when the machine gains a state, an event or a timer. A record a
+  it when the machine gains a state, an event or a timer, or an effect comes
+  under a limit (see [below](#a-limit-holds-through-a-deploy)). A record a
   program cannot read though its version says it can is `Stuck`, with why.
 - **A state has an effect, or waits.** `Do` gives a state the function that
   runs when a run enters it. The effect fires the event that moves the run
@@ -152,16 +153,26 @@ beside the state, and a run let go while one is unseen stays due.
   change to a run is one statement on its row, and `Claim` skips a row
   another statement holds; `braid.services/saga/sqlite` keeps the same row
   in SQLite (see [One file](#one-file-one-writer)); `sagatest.Store` is what
-  every store must pass.
+  every store must pass. Claims under a limit take turns, or two that count at
+  once would both find the one slot free: in PostgreSQL on a row for each
+  limit, which only they lock. An engine whose sagas are under none claims
+  with one statement, as before, and locks no such row. That turn is a
+  transaction of a few statements, so a program that vanishes between two of
+  them, its host gone, would keep the others from claiming for as long as TCP
+  takes to notice. So the server is told to end such a transaction after five
+  seconds of silence, or half a lease if that is less, and a claim waits for
+  its turn no longer than half a lease: after that its engine would give up
+  what it got.
 - **The lease stays on the run's record.** A lease of its own, in a part
   of the store keyed apart from the runs, would let other modules reuse
   saga's fencing, at the cost of a transaction for every `Save` in
-  PostgreSQL. `Renew` takes the run's saga, id and epoch, so such a move
-  would stay inside the stores.
+  PostgreSQL, and a limit would count two kinds of lease. `Renew` takes the
+  run's saga, id and epoch, so such a move would stay inside the stores.
 - **A run at work is a process.** The engine is a process on each node that
   runs sagas, named `saga`; it claims on a tick (`Config.Poll`, a second),
   when told a run has something to do, at the time a run it let go said it
-  would be due, and when a run's work ends while it is full; never sooner,
+  would be due, when a run of its own gives back a slot, and when a run's work
+  ends while it is full; never sooner,
   so a store whose clock runs ahead of the engine's is not asked again and
   again for a run due by its clock only. It spawns a process per run it
   claims, labelled `saga:<name>` and linked to it, which lives while the
@@ -187,6 +198,154 @@ beside the state, and a run let go while one is unseen stays due.
   that cannot is `Stuck`. An undo must do nothing for a step that never
   happened. It builds a `Definition` like any other, so its runs are begun
   and asked about as any other's.
+
+## Who goes first
+
+Engines took the runs that were due by their `Wake`, the time each became
+due. That was right while there were places for all, and wrong for a long
+queue. Every state a run entered set its `Wake` to the moment it did, and a
+failure, to the end of its backoff. So a run that its engine lost at its
+second step, or whose effect failed once, was due later than thousands that
+had waited at their first since they were begun, and went on after all of
+them. One interrupted at its first step kept its place. A queue of work that
+takes hours made that hours for a run that was half done.
+
+- **A place is a time of its own.** `Record.Since` is when the run became
+  ready: by its `Begin`, its timer, a signal or a `Resume`. `Wake` says when
+  it may be claimed, and `Since` in what order. It stays from state to state,
+  between attempts, while the run waits for a slot, and when its owner dies;
+  a wait for a signal or a timer ends it, as the run has nothing to be ready
+  for. So what was begun first is finished first, and a run is passed only by
+  those that were ready before it: a number that does not grow, so none of
+  its priority waits for ever. The time is by the clock of whoever set it, an
+  engine's or the store's, so clocks set apart order runs wrong by as much.
+- **Not by when it came to its step.** The other choice was a new place at
+  each step under a limit, behind those already there. With fewer places than
+  work that brings back what was wrong: a run lost at its second step is
+  behind every run that waits at its first. Its price is that a run which goes
+  round a limit many times with no wait between, by a machine with a loop,
+  has the slot each time until it is done.
+- **Five priorities, and a strict order.** A priority says which of two runs
+  goes first, and five levels say it for any saga: Temporal has as many. The
+  order is strict, so a lower run waits while any higher is ready. A share for
+  the lower ones, or ages that raise them, would make the one question a
+  priority answers, whether this goes before that, depend on what else there
+  is. It is the run's, as it was begun, and no `Save` changes it. An engine
+  stops no effect for a run of a higher priority: an effect cut short runs
+  again, and for a place to be free there are `Concurrency` and the limits,
+  whose waiting runs take none.
+
+## A limit is counted by leases
+
+A service that takes one request at a time was kept from more by each program
+for itself: a gate in memory, an engine with one place for each kind of work,
+a loop beside the sagas. None of that holds on two nodes.
+
+```mermaid
+sequenceDiagram
+    participant E1 as engine on a
+    participant S as Store
+    participant E2 as engine on b
+    Note over S: runs r and q wait for limit L, of one slot: no owner, Limit L
+    E1->>S: Claim, with L: 1 slot
+    S-->>E1: run r, epoch 5, Limit L: it has an owner and a lease, so it holds the slot
+    E2->>S: Claim, with L: 1 slot
+    S-->>E2: none: one lease on a run with Limit L
+    Note over E1: the effect runs, and returns
+    E1->>S: Save(r, epoch 5), Limit "" or let go: the slot is free
+    E1->>S: Claim, as it freed a slot
+    S-->>E1: run q, epoch 2, Limit L
+```
+
+- **The store counts, and counts leases.** The record of a run whose effect is
+  under a limit names it until the effect has run. With no owner, it waits for
+  a slot; with one, it holds one. So a slot is a lease on a run, and there is
+  no count to keep beside them, to be wrong after a crash: what frees the run
+  of an engine that died frees its slot, at the same moment. The promise is
+  that of one owner at a time, no more: an engine that lost its lease ends its
+  effect a quarter of a lease before another may have the slot, and what the
+  clocks do not agree on, the key and the fence cover. So a store refuses to
+  renew a lease that has ended on a run that names a limit, which it allows
+  otherwise: no one else may have the run, and someone the slot.
+- **A run comes to a limited step by letting go.** The owner saves the run
+  with the limit's name and no owner, and the next `Claim` gives a slot to
+  whoever is first in line, which may be a run of another saga, on another
+  node. A claim that kept its run and waited would hold a place and a lease
+  for nothing. A step under a limit costs a claim more, and one to give its
+  slot on; a step under none costs what it did.
+- **Waiting runs are not due.** `Claim` finds them apart from the runs that
+  are due, by limit, and takes no more than there are slots. So a queue of
+  tens of thousands is read as far as the few it takes, by an index that SQL
+  stores keep for it, and no other step waits behind it.
+- **What needs no slot takes none.** A signal, or the timer, may come to a run
+  between two attempts of an effect under a limit. It is then claimed as any
+  run that is due, and loses the limit's name until its engine finds that its
+  effect is still to run. Before the first attempt neither can move the run
+  on, so it has no `Wake`, and a signal that came is marked as seen: the
+  effect is followed by a look at all that wait.
+- **Two steps under one limit give the slot back between them.** Holding it
+  would save a claim and let a run of two steps keep one of a higher priority
+  out for both. The run keeps its place, so of its own priority none that came
+  after goes between.
+- **`Slots` and `Spacing` come with the claim.** The store keeps of a limit its
+  name and when a slot was last given. An engine asks with what its program
+  declares, so a change of a number is a deploy and no migration. While two
+  programs differ, each is right by its own count: the lower one waits for
+  the higher one's runs, and the higher may go past the lower's count. Within
+  one engine two limits of a name must be equal, which `Start` checks.
+- **A name no program knows is no limit.** A run may wait for a slot of a
+  limit that the program has dropped. An engine that runs the saga and does
+  not have the limit takes the run with no slot, and has it go on as its
+  definition says now.
+- **The engine that frees a slot asks at once, the others at their `Poll`.**
+  Nothing is published between engines, so a slot freed on one node is found
+  by another within a `Poll`. That matters only if the one that freed it has
+  no place or no run for it. `Spacing` is different: the store knows when the
+  next slot may be given, so `Claim` says how long that is (`Claimed.Again`),
+  and the engine asks then.
+
+### A limit holds through a deploy
+
+In a rolling deploy the old program knows of no limit, or runs a step that
+has come under one as it always did, with no slot. A new version of the saga
+keeps it from the runs the new program has touched, and that is not enough:
+the old program would begin a run, or take one of its own, and be at the
+effect beside whoever holds the slot.
+
+So the first claim with a saga under a limit, at a version the store has not
+met, takes the saga from lower versions. It raises the version of every run
+that has not ended, and of every one begun from then on: in `postgres` and
+`sqlite` by a trigger on the table, since the program that begins them is one
+that was written before. A run an old program is at work on is told apart by
+its lease. If its state is under a limit now and it holds no slot, it is
+counted as holding one; one that holds a slot, of the limit its step was under
+before, keeps that, since the old program's effect is under that one. Its
+program learns at its next save that the run is a newer one's, as it does after
+a newer program's signal, and lets it go before another effect. Sagas that are
+under no limit are left to both, as before.
+
+This holds for a program on v0.6, whose store knew of no limits: to its claim
+a run that waits for a slot is not due, and its versions are raised as those
+of any other. Its save leaves a run's limit and its place as they were, so the
+SQL stores keep beside them how often the run had been saved when they were
+written: after a save by such a program neither counts, and the place is when
+the run became due. It rests on the version being raised with the limit. Two
+programs that give a saga one version and differ in its limits are two that
+claim to be the same.
+
+A later version that changes no limit has no need of this, and would take all
+the saga's runs from every node not yet deployed, and leave them to no one if
+it were rolled back. So the store keeps the last version that claimed, and
+which states were under which limits there, and takes nothing for the version
+one above it with the same. Over a gap it takes the saga, as the versions
+between may have had other limits, on programs that have not claimed yet.
+
+The saga stays taken: a store cannot tell a rollback from a deploy whose new
+nodes are away for a minute, and if it gave the saga back then, the limit
+would not hold when they return. So after a rollback the old program begins
+runs that no engine claims. It says so in its log, and the way back is a
+version that is higher still, or a statement someone runs knowing that the
+newer programs are gone.
 
 ## One file, one writer
 
@@ -251,7 +410,9 @@ effects and participants see, so each promise has a test, and
 `FuzzEngines` checks them all on every input: three nodes, an engine on
 each, sharing a store through ways to it that fail, hang, or deliver a
 write after its caller gave up; nodes stopped, killed and restarted; runs
-begun, signalled and resumed through any node. `scripts/bugs.sh` puts
+begun, signalled and resumed through any node. Two of the saga's steps are
+under one limit, and each claim is checked against the runs as they were
+before it: none was passed over for one behind it. `scripts/bugs.sh` puts
 each bug of its list back and checks that a test, or the fuzzer, finds it.
 There is no model of the claim and save protocol: one comes if a bug put
 back escapes the fuzzer.

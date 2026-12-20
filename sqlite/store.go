@@ -29,6 +29,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"regexp"
 	"slices"
@@ -106,21 +107,39 @@ func (s *Store) Migrate(ctx context.Context) error {
 
 // columns of a run, in the order scanRun reads them.
 const columns = `saga, id, saga_version, state, data, visit, effect_done, attempts,
-	error, cause, status, wake, retry_at, deadline, owner, lease_until, epoch,
-	seen, revision, created_at, updated_at, inbox`
+	error, cause, status, priority, place, under, wake, retry_at, deadline, owner,
+	lease_until, epoch, seen, revision, created_at, updated_at, inbox`
 
+// queries are a store's. The names a query gives end in $, which no table's
+// may have, so that none hides the store's table.
 type queries struct {
 	// version makes the table that keeps how many steps were taken; steps
 	// are the migrations, in order, each its statements.
 	versionTable, version, getVersion, dropVersion, setVersion    string
 	steps                                                         [][]string
 	create, get, list, claim, save, renew, signal, status, resume string
+	// unmet says whether name, keep, raise and meet have anything to do: to take
+	// sagas under limits from older programs.
+	unmet, name, keep, raise, meet string
+	// gave notes a slot given, and again is the claim's Again.
+	gave, again string
 }
+
+// never is a time after any other, where min takes no NULL.
+const never = "9223372036854775807"
+
+// saves is how often a run was saved or resumed, its creation included: a
+// claim adds one to its epoch too, and a signal to its last_seq.
+const saves = `revision - epoch - last_seq`
 
 // newQueries are the queries on the table name. A time is its microseconds
 // since 1970, NULL for never.
 func newQueries(name string) queries {
-	t, versions := `"`+name+`"`, `"`+name+`_schema"`
+	t, versions, limits, sagas := `"`+name+`"`, `"`+name+`_schema"`, `"`+name+`$limits"`, `"`+name+`$sagas"`
+	var priorities []string
+	for p := saga.Lowest; p <= saga.Highest; p++ {
+		priorities = append(priorities, "("+strconv.Itoa(int(p))+")")
+	}
 	active, done, stuck := strconv.Itoa(int(saga.Active)), strconv.Itoa(int(saga.Done)), strconv.Itoa(int(saga.Stuck))
 	steps := [][]string{{
 		`CREATE TABLE ` + t + ` (
@@ -157,7 +176,68 @@ func newQueries(name string) queries {
 	PRIMARY KEY (saga, id)
 ) STRICT`,
 		`CREATE INDEX "` + name + `_due" ON ` + t + ` (saga, due) WHERE status = ` + active,
+	}, {
+		`ALTER TABLE ` + t + ` ADD COLUMN priority INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE ` + t + ` ADD COLUMN since INTEGER`,
+		`ALTER TABLE ` + t + ` ADD COLUMN limited TEXT NOT NULL DEFAULT ''`,
+		// How often the run had been saved or resumed when since and limited
+		// were written: a program that knows of neither leaves them behind.
+		`ALTER TABLE ` + t + ` ADD COLUMN noted INTEGER NOT NULL DEFAULT 0`,
+		// The limit the run waits for a slot of, or holds one of while it has
+		// an owner; '' for none.
+		`ALTER TABLE ` + t + ` ADD COLUMN under TEXT GENERATED ALWAYS AS
+	(CASE WHEN noted = ` + saves + ` THEN limited ELSE '' END) VIRTUAL`,
+		// The run's place: its since, or, as a program that writes none left
+		// it, when it became due.
+		`ALTER TABLE ` + t + ` ADD COLUMN place INTEGER GENERATED ALWAYS AS
+	(nullif(min(ifnull(CASE WHEN noted = ` + saves + ` THEN since END, ` + never + `), ifnull(wake, ` + never + `),
+		CASE WHEN json_extract(inbox, '$[#-1].seq') > seen THEN updated_at ELSE ` + never + ` END), ` + never + `)) VIRTUAL`,
+		// When a run that waits for a slot may have one.
+		`ALTER TABLE ` + t + ` ADD COLUMN ready INTEGER GENERATED ALWAYS AS
+	(max(ifnull(lease_until, 0), ifnull(retry_at, 0))) VIRTUAL`,
+		// The runs that are due, or will be; those with a signal to see; those
+		// that wait for a slot; and those that hold one.
+		`DROP INDEX "` + name + `_due"`,
+		`CREATE INDEX "` + name + `_due" ON ` + t + ` (saga, priority, place, id, due)
+	WHERE status = ` + active + ` AND due IS NOT NULL`,
+		`CREATE INDEX "` + name + `$signalled" ON ` + t + ` (saga, priority DESC, place, id)
+	WHERE status = ` + active + ` AND due = 0`,
+		`CREATE INDEX "` + name + `$slots" ON ` + t + ` (under, saga, priority DESC, place, id, ready)
+	WHERE status = ` + active + ` AND under <> ''`,
+		`CREATE INDEX "` + name + `$held" ON ` + t + ` (under, lease_until) WHERE under <> '' AND owner <> ''`,
+		// Every limit a run has waited for, and when a slot of it was last given.
+		`CREATE TABLE ` + limits + ` (name TEXT PRIMARY KEY NOT NULL, given INTEGER) STRICT`,
+		// The sagas that came under a limit, and the least version of their runs
+		// since, which a program that knows of no limit does not reach.
+		`CREATE TABLE ` + sagas + ` (
+	saga    TEXT PRIMARY KEY NOT NULL,
+	version INTEGER NOT NULL,
+	-- The last version that claimed, and the limits of its states, as JSON:
+	-- the same, at each from the least on.
+	met     INTEGER NOT NULL,
+	states  TEXT NOT NULL
+) STRICT`,
+		`CREATE TRIGGER "` + name + `$raise" AFTER INSERT ON ` + t + `
+	WHEN NEW.saga_version < (SELECT version FROM ` + sagas + ` WHERE saga = NEW.saga)
+BEGIN
+	UPDATE ` + t + ` SET saga_version = (SELECT version FROM ` + sagas + ` WHERE saga = NEW.saga) WHERE rowid = NEW.rowid;
+END`,
 	}}
+
+	// What the claims have in common. ?1 is a JSON object of the sagas'
+	// versions, ?2 one of the limits, each {slots, spacing}, and ?3 the time.
+	const given = `WITH versions$ AS (
+	SELECT key AS saga, value AS version FROM json_each(?1)
+), known$ AS (
+	SELECT key AS name, value->>'slots' AS slots, value->>'spacing' AS spacing FROM json_each(?2)
+)`
+	// The limit's spacing keeps its slots back. A slot given further ahead than
+	// that was given by a clock since set back, and is no bar.
+	const apart = `(l.given + k.spacing > ?3 AND l.given <= ?3 + k.spacing)`
+	held := `(SELECT count(*) FROM ` + t + ` h WHERE h.under = l.name AND h.under <> '' AND h.owner <> '' AND h.lease_until > ?3)`
+	waits := `r.status = ` + active + ` AND r.under = l.name AND r.under <> '' AND r.saga = v.saga AND r.ready <= ?3
+			AND r.saga_version <= v.version AND (r.due IS NULL OR r.due > ?3)`
+
 	return queries{
 		versionTable: name + "_schema",
 		version:      `CREATE TABLE ` + versions + ` (version INTEGER NOT NULL) STRICT`,
@@ -168,32 +248,99 @@ func newQueries(name string) queries {
 
 		create: `INSERT INTO ` + t + ` (saga, id, saga_version, state, data, visit, effect_done, attempts,
 	error, cause, status, wake, retry_at, deadline, owner, lease_until, epoch, seen, inbox, last_seq,
-	revision, created_at, updated_at)
-VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, '', NULL, 0, 0, '[]', 0, 1, ?15, ?15)
+	revision, created_at, updated_at, priority, since, limited, noted)
+VALUES (?1, ?2, max(?3, ifnull((SELECT version FROM ` + sagas + ` WHERE saga = ?1), 0)), ?4, ?5, ?6, ?7, ?8,
+	?9, ?10, ?11, ?12, ?13, ?14, '', NULL, 0, 0, '[]', 0, 1, ?15, ?15, ?16, ?17, ?18, 1)
 ON CONFLICT (saga, id) DO NOTHING
 RETURNING ` + columns,
 
 		get:  `SELECT ` + columns + ` FROM ` + t + ` WHERE saga = ?1 AND id = ?2`,
 		list: `SELECT ` + columns + ` FROM ` + t + ` WHERE saga = ?1 ORDER BY id`,
 
-		// ?2 is a JSON object of the sagas' versions. A CROSS JOIN is made in
-		// the order written, so each saga's due runs come from the index.
-		claim: `UPDATE ` + t + ` SET owner = ?1, lease_until = ?3, epoch = epoch + 1, revision = revision + 1
-WHERE rowid IN (
-	SELECT r.rowid FROM json_each(?2) v CROSS JOIN ` + t + ` r ON r.saga = v.key
-	WHERE r.status = ` + active + ` AND r.due <= ?4 AND r.saga_version <= v.value
-		AND (r.owner = '' OR r.lease_until <= ?4)
-	ORDER BY r.wake, r.saga, r.id -- NULLs first
-	LIMIT ?5
+		// Of each saga and priority, the first runs that are due, and of each
+		// limit, as many that wait as it has slots free, or of one the caller
+		// does not know, the first; and the first of them all. A CROSS JOIN is
+		// made in the order written, and each subquery with a LIMIT reads what
+		// it returns from its index.
+		claim: given + `, free$ AS MATERIALIZED (
+	SELECT l.name, CASE
+		WHEN k.name IS NULL THEN NULL
+		WHEN ` + apart + ` THEN 0
+		ELSE min(k.slots - ` + held + `, CASE WHEN k.spacing > 0 THEN 1 ELSE k.slots END)
+	END AS slots
+	FROM ` + limits + ` l LEFT JOIN known$ k ON k.name = l.name
+), priorities$ (priority) AS (
+	VALUES ` + strings.Join(priorities, ", ") + `
+), found$ AS (
+	SELECT r.rowid AS run, r.priority, r.place, r.saga, r.id
+	FROM versions$ v CROSS JOIN priorities$ p CROSS JOIN ` + t + ` r ON r.rowid IN (
+		SELECT r.rowid FROM ` + t + ` r
+		WHERE r.status = ` + active + ` AND r.due IS NOT NULL AND r.saga = v.saga AND r.priority = p.priority
+			AND r.place <= ?3 AND r.due <= ?3 AND r.saga_version <= v.version AND (r.owner = '' OR r.lease_until <= ?3)
+		ORDER BY r.place, r.id LIMIT ?6
+	)
+	UNION ALL -- those signalled by a clock since set back
+	SELECT r.rowid, r.priority, r.place, r.saga, r.id
+	FROM versions$ v CROSS JOIN ` + t + ` r ON r.rowid IN (
+		SELECT r.rowid FROM ` + t + ` r
+		WHERE r.status = ` + active + ` AND r.due = 0 AND r.saga = v.saga AND r.place > ?3
+			AND r.saga_version <= v.version AND (r.owner = '' OR r.lease_until <= ?3)
+		ORDER BY r.priority DESC, r.place, r.id LIMIT ?6
+	)
+	UNION ALL
+	SELECT run, priority, place, saga, id FROM (
+		SELECT r.rowid AS run, r.priority, r.place, r.saga, r.id, l.slots,
+			row_number() OVER (PARTITION BY l.name ORDER BY r.priority DESC, r.place, r.saga, r.id) AS nth
+		FROM free$ l CROSS JOIN versions$ v CROSS JOIN ` + t + ` r ON r.rowid IN (
+			SELECT r.rowid FROM ` + t + ` r
+			WHERE ` + waits + `
+			ORDER BY r.priority DESC, r.place, r.id LIMIT ?6
+		)
+		WHERE l.slots IS NULL OR l.slots > 0
+	) WHERE slots IS NULL OR nth <= slots
 )
+UPDATE ` + t + ` SET owner = ?4, lease_until = ?5, epoch = epoch + 1, revision = revision + 1, since = place, noted = ` + saves + `,
+	limited = CASE WHEN due <= ?3 OR under NOT IN (SELECT name FROM known$) THEN '' ELSE under END,
+	wake = CASE WHEN under <> '' AND (due <= ?3 OR under NOT IN (SELECT name FROM known$)) THEN ?3 ELSE wake END
+WHERE rowid IN (SELECT run FROM found$ ORDER BY priority DESC, place, saga, id LIMIT ?6)
 RETURNING ` + columns,
+		gave: `UPDATE ` + limits + ` SET given = ?2 WHERE name = ?1`,
+		again: given + `
+SELECT ifnull(min(l.given + k.spacing - ?3), 0) FROM ` + limits + ` l JOIN known$ k ON k.name = l.name
+WHERE ` + apart + ` AND k.slots > ` + held + ` AND EXISTS (
+	SELECT 1 FROM versions$ v CROSS JOIN ` + t + ` r
+	WHERE ` + waits + `
+)`,
+
+		// How many of the claim's limits, ?2, and of the sagas under them, ?1,
+		// at their versions, are yet to be met.
+		unmet: `SELECT (SELECT count(*) FROM json_each(?2) k WHERE k.key NOT IN (SELECT name FROM ` + limits + `))
+	+ (SELECT count(*) FROM json_each(?1) v WHERE v.value > ifnull((SELECT met FROM ` + sagas + ` WHERE saga = v.key), -1))`,
+		name: `INSERT INTO ` + limits + ` (name) SELECT value FROM json_each(?1) WHERE TRUE ON CONFLICT DO NOTHING`,
+		// The sagas that the version before has under the same limits need not be
+		// taken from it.
+		keep: `UPDATE ` + sagas + ` SET met = v.value FROM json_each(?1) v JOIN json_each(?2) u ON u.key = v.key
+WHERE saga = v.key AND met = v.value - 1 AND states = u.value`,
+		// The runs of a saga met at a version, ?1, whose effects are under
+		// limits, ?2, by state. An owner that has one now has a lower version.
+		raise: `UPDATE ` + t + ` SET saga_version = max(saga_version, v.value),
+	limited = CASE WHEN owner = '' OR lease_until <= ?3 OR under <> '' THEN under ELSE ifnull(
+		(SELECT s.value FROM json_each(?2) u, json_each(u.value) s WHERE u.key = saga AND s.key = state), '') END,
+	since = place, noted = ` + saves + `
+FROM json_each(?1) v
+WHERE saga = v.key AND status <> ` + done + ` AND v.value > ifnull((SELECT met FROM ` + sagas + ` s WHERE s.saga = v.key), -1)`,
+		meet: `INSERT INTO ` + sagas + ` (saga, version, met, states)
+SELECT v.key, v.value, v.value, u.value FROM json_each(?1) v JOIN json_each(?2) u ON u.key = v.key WHERE TRUE
+ON CONFLICT (saga) DO UPDATE SET version = excluded.version, met = excluded.met, states = excluded.states
+WHERE met < excluded.met`,
 
 		// The save, fenced by the epoch, takes the signals it consumed, a
 		// JSON array of their Seqs, out of the inbox as the row has it then,
 		// those that came since included.
 		save: `UPDATE ` + t + ` SET saga_version = max(saga_version, ?3), state = ?4, data = ?5,
 	visit = ?6, effect_done = ?7, attempts = ?8, error = ?9, cause = ?10, status = ?11, wake = ?12,
-	retry_at = ?13, deadline = ?14, seen = ?15,
+	retry_at = ?13, deadline = ?14, seen = ?15, limited = ?21, noted = ` + saves + ` + 1,
+	since = CASE WHEN last_seq > ?15 THEN min(ifnull(?20, ?19), ?19) ELSE ?20 END,
 	owner = CASE WHEN ?16 = '' THEN '' ELSE owner END,
 	lease_until = CASE WHEN ?16 = '' THEN NULL ELSE lease_until END,
 	inbox = (SELECT json_group_array(json(value)) FROM (
@@ -203,12 +350,14 @@ RETURNING ` + columns,
 WHERE saga = ?1 AND id = ?2 AND epoch = ?17
 RETURNING ` + columns,
 
-		renew: `UPDATE ` + t + ` SET lease_until = ?4 WHERE saga = ?1 AND id = ?2 AND epoch = ?3 AND owner <> ''`,
+		renew: `UPDATE ` + t + ` SET lease_until = ?4 WHERE saga = ?1 AND id = ?2 AND epoch = ?3 AND owner <> ''
+	AND (under = '' OR lease_until > ?5)`,
 
 		// ?3 is the signal as the inbox keeps it, but for its Seq.
 		signal: `UPDATE ` + t + ` SET
 	inbox = json_insert(inbox, '$[#]', json_set(?3, '$.seq', max(last_seq, seen) + 1)),
 	last_seq = max(last_seq, seen) + 1, saga_version = max(saga_version, ?4),
+	since = min(ifnull(place, ?5), ?5), limited = under, noted = revision - epoch - max(last_seq, seen),
 	revision = revision + 1, updated_at = ?5
 WHERE saga = ?1 AND id = ?2 AND status <> ` + done + ` AND json_array_length(inbox) < ?6`,
 		status: `SELECT status FROM ` + t + ` WHERE saga = ?1 AND id = ?2`,
@@ -233,8 +382,10 @@ func (s *Store) Create(ctx context.Context, r saga.Record) (saga.Record, bool, e
 		}
 		run, err = scanRun(conn.QueryRowContext(ctx, s.q.create, r.Saga, r.ID, version, r.State, nullBytes(r.Data),
 			int64(r.Visit), r.EffectDone, r.Attempts, r.Error, r.Cause, int64(r.Status),
-			micros(r.Wake), micros(r.RetryAt), micros(r.Deadline), micros(time.Now())))
-		created = err == nil
+			micros(r.Wake), micros(r.RetryAt), micros(r.Deadline), micros(time.Now()), int64(r.Priority), micros(r.Since), r.Limit))
+		if created = err == nil; created && r.Limit != "" { // the run may be the first to wait for it
+			err = s.name(ctx, conn, r.Limit)
+		}
 		if errors.Is(err, sql.ErrNoRows) { // it is there
 			run, err = scanRun(conn.QueryRowContext(ctx, s.q.get, r.Saga, r.ID))
 		}
@@ -246,41 +397,120 @@ func (s *Store) Create(ctx context.Context, r saga.Record) (saga.Record, bool, e
 	return run, created, nil
 }
 
-// Claim gives owner up to n runs that are due. A lease is counted from the
-// call, as its engine counts it, so Claim waits for the write lock no longer
-// than half of one: a run claimed later would be given up as it was begun.
-func (s *Store) Claim(ctx context.Context, owner string, sagas map[string]uint64, ttl time.Duration, n int) ([]saga.Record, error) {
-	if n <= 0 || len(sagas) == 0 {
-		return nil, nil
+// Claim gives c.Owner up to c.N runs that are due, or have a slot of their
+// limit. A lease is counted from the call, as its engine counts it, so Claim
+// waits for the write lock no longer than half of one: a run claimed later
+// would be given up as it was begun.
+func (s *Store) Claim(ctx context.Context, c saga.ClaimSpec) (saga.Claimed, error) {
+	if c.N <= 0 || len(c.Sagas) == 0 {
+		return saga.Claimed{}, nil
 	}
-	var runs []saga.Record
-	until := time.Now().Add(ttl)
-	wait, cancel := context.WithTimeout(ctx, ttl/2)
+	var got saga.Claimed
+	until := time.Now().Add(c.Lease)
+	wait, cancel := context.WithTimeout(ctx, c.Lease/2)
 	defer cancel()
-	err := s.writeWithin(ctx, wait, "claim", func(conn *sql.Conn) error {
-		versions := make(map[string]int64, len(sagas))
-		for name, v := range sagas {
-			version, err := integer(v)
-			if err != nil {
-				return err
-			}
-			versions[name] = version
-		}
-		arg, err := json.Marshal(versions)
-		if err != nil {
-			return err
-		}
-		runs, err = scanRuns(conn.QueryContext(ctx, s.q.claim, owner, string(arg), micros(until), micros(time.Now()), n))
+	err := s.writeWithin(ctx, wait, "claim", func(conn *sql.Conn) (err error) {
+		got, err = s.claim(ctx, conn, c, until)
 		return err
 	})
 	if err != nil {
-		return nil, err
+		return saga.Claimed{}, err
 	}
 	// RETURNING has an order of its own.
-	slices.SortFunc(runs, func(a, b saga.Record) int {
-		return cmp.Or(a.Wake.Compare(b.Wake), cmp.Compare(a.Saga, b.Saga), cmp.Compare(a.ID, b.ID))
+	slices.SortFunc(got.Runs, func(a, b saga.Record) int {
+		return cmp.Or(cmp.Compare(b.Priority, a.Priority), a.Since.Compare(b.Since), cmp.Compare(a.Saga, b.Saga), cmp.Compare(a.ID, b.ID))
 	})
-	return runs, nil
+	return got, nil
+}
+
+func (s *Store) claim(ctx context.Context, conn *sql.Conn, c saga.ClaimSpec, until time.Time) (saga.Claimed, error) {
+	// limit is a saga.Limit as the queries read it.
+	type limit struct {
+		Slots   int   `json:"slots"`
+		Spacing int64 `json:"spacing"` // microseconds
+	}
+	versions, under, limits := map[string]int64{}, map[string]int64{}, map[string]limit{}
+	for name, v := range c.Sagas {
+		version, err := integer(v)
+		if err != nil {
+			return saga.Claimed{}, err
+		}
+		versions[name] = version
+	}
+	for name := range c.Limited {
+		under[name] = versions[name]
+	}
+	spaced := false
+	for _, l := range c.Limits {
+		limits[l.Name] = limit{l.Slots, l.Spacing.Microseconds()}
+		spaced = spaced || l.Spacing > 0
+	}
+	var args [4]string // as JSON
+	for i, v := range []any{versions, limits, under, c.Limited} {
+		// In one order, as what it makes is compared as text.
+		b, err := json.Marshal(v, json.Deterministic(true))
+		if err != nil { // a name that is not UTF-8
+			return saga.Claimed{}, err
+		}
+		args[i] = string(b)
+	}
+	now := micros(time.Now())
+	if len(limits) > 0 {
+		var unmet int
+		err := conn.QueryRowContext(ctx, s.q.unmet, args[2], args[1]).Scan(&unmet)
+		if err == nil && unmet > 0 {
+			err = s.meet(ctx, conn, slices.Collect(maps.Keys(limits)), args[2], args[3], now)
+		}
+		if err != nil {
+			return saga.Claimed{}, err
+		}
+		// What that took is gone from the lease, and may be most of it.
+		if time.Until(until) < c.Lease/2 {
+			return saga.Claimed{Again: time.Microsecond}, nil
+		}
+		now = micros(time.Now())
+	}
+	runs, err := scanRuns(conn.QueryContext(ctx, s.q.claim, args[0], args[1], now, c.Owner, micros(until), c.N))
+	if err != nil {
+		return saga.Claimed{}, err
+	}
+	for _, r := range runs {
+		if r.Limit != "" {
+			if _, err := conn.ExecContext(ctx, s.q.gave, r.Limit, now); err != nil {
+				return saga.Claimed{}, err
+			}
+		}
+	}
+	var again int64
+	if spaced {
+		err = conn.QueryRowContext(ctx, s.q.again, args[0], args[1], now).Scan(&again)
+	}
+	return saga.Claimed{Runs: runs, Again: time.Duration(again) * time.Microsecond}, err
+}
+
+// meet keeps the limits' names, and takes the sagas under them, in states,
+// from the programs of lower versions.
+func (s *Store) meet(ctx context.Context, conn *sql.Conn, limits []string, under, states string, now any) error {
+	if err := s.name(ctx, conn, limits...); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, s.q.keep, under, states); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, s.q.raise, under, states, now); err != nil {
+		return err
+	}
+	_, err := conn.ExecContext(ctx, s.q.meet, under, states)
+	return err
+}
+
+// name keeps the names of limits.
+func (s *Store) name(ctx context.Context, conn *sql.Conn, names ...string) error {
+	arg, err := json.Marshal(names)
+	if err == nil {
+		_, err = conn.ExecContext(ctx, s.q.name, string(arg))
+	}
+	return err
 }
 
 // Save writes the state of a run its caller owns.
@@ -295,7 +525,7 @@ func (s *Store) Save(ctx context.Context, r saga.Record) (saga.Record, error) {
 		run, err = scanRun(conn.QueryRowContext(ctx, s.q.save, r.Saga, r.ID, version, r.State, nullBytes(r.Data),
 			int64(r.Visit), r.EffectDone, r.Attempts, r.Error, r.Cause, int64(r.Status),
 			micros(r.Wake), micros(r.RetryAt), micros(r.Deadline), int64(r.Seen), r.Owner, int64(r.Epoch),
-			string(consumed), micros(time.Now())))
+			string(consumed), micros(time.Now()), micros(r.Since), r.Limit))
 		if errors.Is(err, sql.ErrNoRows) { // the epoch was not the run's
 			return saga.ErrLost
 		}
@@ -311,7 +541,7 @@ func (s *Store) Save(ctx context.Context, r saga.Record) (saga.Record, error) {
 func (s *Store) Renew(ctx context.Context, sagaName, id string, epoch uint64, ttl time.Duration) error {
 	until := time.Now().Add(ttl)
 	return s.write(ctx, "renew", func(conn *sql.Conn) error {
-		renewed, err := changed(conn.ExecContext(ctx, s.q.renew, sagaName, id, int64(epoch), micros(until)))
+		renewed, err := changed(conn.ExecContext(ctx, s.q.renew, sagaName, id, int64(epoch), micros(until), micros(time.Now())))
 		if err == nil && !renewed {
 			return saga.ErrLost
 		}
@@ -578,13 +808,14 @@ func scanRun(row interface{ Scan(...any) error }) (saga.Record, error) {
 	var (
 		r                                  saga.Record
 		version, visit, epoch, seen, rev   int64
+		place                              sql.Null[int64]
 		wake, retryAt, deadline, leaseEnds sql.Null[int64]
 		created, updated                   int64
 		inbox                              []byte
 	)
 	if err := row.Scan(&r.Saga, &r.ID, &version, &r.State, &r.Data, &visit, &r.EffectDone, &r.Attempts,
-		&r.Error, &r.Cause, &r.Status, &wake, &retryAt, &deadline, &r.Owner, &leaseEnds, &epoch,
-		&seen, &rev, &created, &updated, &inbox); err != nil {
+		&r.Error, &r.Cause, &r.Status, &r.Priority, &place, &r.Limit, &wake, &retryAt, &deadline, &r.Owner,
+		&leaseEnds, &epoch, &seen, &rev, &created, &updated, &inbox); err != nil {
 		return saga.Record{}, err
 	}
 	var signals []signal
@@ -596,7 +827,7 @@ func scanRun(row interface{ Scan(...any) error }) (saga.Record, error) {
 	}
 	r.SagaVersion, r.Visit, r.Epoch, r.Seen, r.Revision = uint64(version), uint64(visit), uint64(epoch), uint64(seen), uint64(rev)
 	r.Data = nullBytes(r.Data)
-	r.Wake, r.RetryAt, r.Deadline, r.LeaseUntil = instant(wake), instant(retryAt), instant(deadline), instant(leaseEnds)
+	r.Since, r.Wake, r.RetryAt, r.Deadline, r.LeaseUntil = instant(place), instant(wake), instant(retryAt), instant(deadline), instant(leaseEnds)
 	r.CreatedAt, r.UpdatedAt = time.UnixMicro(created), time.UnixMicro(updated)
 	return r, nil
 }

@@ -208,6 +208,7 @@ the effect fires an event for it.
 | `Backoff(lo, hi)` | the wait after the first failure, doubling to `hi`; 100ms to a minute by default |
 | `Attempts(n)` | the tries in one visit before the effect has failed for good; 0, the default, is no bound |
 | `Otherwise(ev)` | fires `ev` once the effect has failed for good |
+| `Under(limit)` | runs the effect with a slot of `limit` only (see [Limits](#limits)) |
 
 `Permanent(err)` marks an error trying again cannot get past: the effect is
 not run again; `Permanent(nil)` is nil. An effect that panics, or returns an
@@ -270,6 +271,82 @@ whose time has come, so a timer outlasts the engine that set it, and no
 process waits for it. It fires once: a machine that does not take it, or
 takes it by an internal transition, stays in the state with no timer.
 
+## Priorities
+
+A run has a priority: `Lowest`, `Low`, `Normal`, `High` or `Highest`. Its
+definition gives it, `Normal` if it says nothing, and `Begin` may give one
+run its own; it stays the run's to its end.
+
+```go
+message := saga.Define[*feedv1.Message]("message", rules...).Priority(saga.High)
+history := saga.Define[*feedv1.Message]("history", rules...)
+
+_, err := history.Begin(ctx, eng, "42", m, saga.WithPriority(saga.Low))
+```
+
+Of the runs an engine may take, of all its sagas, it takes the highest
+priority first. The order is strict: while higher runs are always ready, a
+lower one waits, however long. An engine whose places are all taken takes
+nothing until one comes free; it stops no run for another.
+
+Within a priority, the run that has been ready longest is first: since it was
+begun, or, if it waited for a signal or its timer, since that came. It keeps
+that place until it waits for one again, from state to state, between the
+attempts of an effect and when its engine stops or dies. So a run that was
+interrupted, or failed, goes on before those that became ready after it.
+
+## Limits
+
+A limit bounds how many runs are in the effects under it at once, of all the
+sagas, on all the engines that share the store: for a service that takes one
+request at a time, say.
+
+```go
+feed := saga.Limit{Name: "feed", Slots: 1, Spacing: 1500 * time.Millisecond}
+model := saga.Limit{Name: "model", Slots: 1}
+
+message.
+    Do(Fetching, fetch, saga.Under(feed)).
+    Do(Judging, judge, saga.Under(model)).
+    Do(Alerting, alert)
+history.
+    Do(Fetching, fetch, saga.Under(feed)).
+    Do(Judging, judge, saga.Under(model))
+```
+
+A run holds a slot while its effect runs, and no longer: it gives it back as
+the effect returns, and holds none while it waits for its next attempt, a
+signal or its timer. It needs none to take a signal or its timer either. A
+free slot goes to the first run that waits for it, by its priority and its
+place, of whatever saga. A run that goes from one effect under a limit to
+another under the same one gives its slot back between them, and a run of a
+higher priority may have it first.
+
+A run that waits for a slot is a record and no more: no process, no place of
+`Config.Concurrency`, no lease. Thousands that wait for one limit keep no
+one from a step under another, or under none. `Spacing` is the least time
+from one slot given to the next, by the store's clock, whichever engines they
+go to; 0 is none.
+
+The promise is as strong as that of one owner for a run. A slot is held
+under the run's lease, so an engine that dies frees its slots as its leases
+end, and one that is cut off from the store ends its effects before that. The
+engine that frees a slot gives it on at once, if it has a run and a place for
+it; the other engines find it at their next `Poll`.
+
+The name is what makes a limit one: in an engine, two limits of one name must
+be the same. Programs may differ, while a change is rolled out. Each then
+claims by its own `Slots` and `Spacing`, so with a lower count in one, that
+one waits until enough slots are free. A step that comes under a limit needs
+the saga's [`Version`](#two-versions-of-a-program) raised. An effect is
+under one limit at most. A step of a `Sequence`, and its `Undo`, take `Under`
+as any option of `Do`.
+
+The time of `After` counts from the state's entry, the wait for a slot
+included, but the effect's first attempt comes before the timer, as always.
+A step under a limit costs a claim more than one under none, to take the
+slot, and one to give it on.
+
 ## Engines
 
 `Start` runs sagas on a node, from a store, until the node stops. Engines
@@ -281,12 +358,13 @@ on several nodes that share a store share the runs.
 | `Name` | the engine's process's registered name; `saga` by default |
 | `Poll` | how often the engine asks the store for runs that are due, and `Wait` about a run; 1s |
 | `Lease` | how long a claim holds a run without being renewed; 30s |
-| `Concurrency` | how many runs the engine works on at once; 64 |
+| `Concurrency` | how many runs the engine works on at once, those that wait not among them; 64 |
 
 The engine is a process. It claims the runs that have something to do on
 each tick; at once when a run is begun, signalled or resumed through it;
-at the time a run it let go said it would be due, if that comes before the
-next tick, by the engine's own clock; and as soon as a run's work ends
+at the time a run it let go said it would be due, or a limit's `Spacing`
+ends, if that comes before the next tick, by the engine's own clock; as soon
+as a run of its own gives back a slot; and as soon as a run's work ends
 while it is full. For each run it claims it spawns a process, labelled
 `saga:<name>` and linked to it, which lives while the run has work and
 exits when it waits. A run that waits is a record and no more.
@@ -319,16 +397,37 @@ are. Raise the version when the machine gains a state, an event or a timer.
 A record a program cannot read though its version says it can is `Stuck`,
 with why.
 
+Raise it too when an effect comes under a limit, or under another one: the
+old program would run it with no slot, or one of the limit it was under.
+Once an engine of the new version has asked the store for runs, the old
+program is given none of that saga, not even those it begins, and a run it is
+at the effect of then holds a slot until it is done: of the limit it had, or,
+if it had none, of the new one. So each limit holds through the deploy. A
+program that does not raise the version has no such promise.
+
+A version raised by one that leaves the saga's limits as they are takes
+nothing: the old program keeps them too, and goes on with its runs. Raised by
+more, it takes them all, since what the versions between had is not known.
+
+It stays so if the old program is deployed again: the runs it begins wait for
+a newer one, and its engine logs a warning at the first. So to take a limit
+back, deploy the machine without it under a version higher still, which is
+given all the runs. The READMEs of [postgres](postgres/README.md#going-back)
+and [sqlite](sqlite/README.md#going-back) say how to give them to a program of
+a lower version.
+
 ## Asking about a run
 
 `Get` returns a run as it stands, `Wait` once it is `Done` or `Stuck`, both
 as a `Snapshot`: its state, data, status, the failures of the state's
-effect in this visit, the last error and the `Cause`. A run is `Active`
+effect in this visit, the last error, the `Cause`, and the `Limit` its effect
+waits for a slot of, or runs with one of. A run is `Active`
 while it goes on, at work or waiting for a signal, a timer or its next
 attempt. `Store.List` returns the records of a saga, by id.
 
 From outside the program, the node's Inspector shows each engine's inspect
-map: each saga it runs with its version (`saga order: v2`), how many runs
+map: each saga it runs with its version (`saga order: v2`), each limit they
+are under as it has it (`limit feed: 1, 1.5s apart`), how many runs
 it works on (`working`), and each of them with its process
 (`run order/order-123: <a.1.7>`). The engine takes no calls: it answers
 one with an error. A run's data stays in the store.
@@ -338,8 +437,8 @@ one with an error. A run's data stays in the store.
 `Store` is one interface: `Create` if absent, `Claim`, `Save` (fenced by
 the epoch), `Renew`, `Signal`, `Resume`, `Get` and `List`. The engine has no
 state of its own: ownership is a lease in the store, a timer is a field of
-the record, and nothing is published, so the store is the only part that
-must outlast a process.
+the record, a slot of a limit is a lease on a run that names it, and nothing
+is published, so the store is the only part that must outlast a process.
 
 `saga.Memory()` keeps the runs in memory: for tests, and for sagas that
 need not outlast their program.

@@ -20,8 +20,8 @@ d174b287d62b6c71  define.go Do: a state the machine lacks, or that ends a run: t
 c257bea19c96eddd  define.go Accept: an event no transition takes: likewise
 
 # Moments no test holds open.
-fa0095051d899db5  engine.go loop: Start stores the same PID as Spawn returns; the loop's store covers only the moment before, when no run is at work yet
-1c202ddceaaf88a3  engine.go claim: a stop between the loop's receive and its claim: the claim's runs are let go as SpawnMonitor fails
+7162c58b4c26c000  engine.go loop: Start stores the same PID as Spawn returns; the loop's store covers only the moment before, when no run is at work yet
+fac7fef102922fa0  engine.go claim: a stop between the loop's receive and its claim: the claim's runs are let go as SpawnMonitor fails
 
 # What a done func frees: nothing reads the context after it.
 14e0b2ca3e3e4ef2  engine.go outlive: done's cancel ends a ctx nothing reads after done
@@ -34,4 +34,8 @@ a1becd06080db810  engine.go work: the renewal's done ends rctx, which nothing re
 f8f8fcc190c4a29d  engine.go work: the work ends unreleased only when told to exit, or lost; a run released has no owner, and Renew of it is ErrLost
 
 # Release: a wake the loop drops.
-82e501aeda8f6825  engine.go release: a wake past the tick: the loop keeps only a wake before its tick
+2e744e1ea81d97ee  engine.go release: a wake past the tick: the loop keeps only a wake before its tick
+
+# Limits.
+15fd7b4d0855f665  engine.go work: a run with a slot is saved before its effect only if its timer, come by this clock and not yet by the store's, is taken by an internal transition: the slot it gives back later is then found by a Poll
+e0e25884ef18ffb3  memory.go Claim: with N runs taken, each of the rest is passed over likewise

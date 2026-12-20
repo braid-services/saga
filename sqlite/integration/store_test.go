@@ -67,7 +67,7 @@ func TestWhatIsKept(t *testing.T) {
 		}
 		must(t, s.Signal(ctx, "日\"\n", odd, saga.Signal{Event: "e\"\x00日", Payload: []byte{}, Version: math.MaxInt64}))
 		must(t, s.Signal(ctx, "日\"\n", odd, saga.Signal{Event: "x", Payload: []byte{0, 0xff}}))
-		got, err := s.Claim(ctx, odd, map[string]uint64{"日\"\n": math.MaxInt64, "other": 1}, time.Minute, 1)
+		got, err := claim(ctx, s, odd, map[string]uint64{"日\"\n": math.MaxInt64, "other": 1}, time.Minute, 1)
 		if err != nil || len(got) != 1 {
 			t.Fatal(got, err)
 		}
@@ -116,7 +116,7 @@ func TestErrors(t *testing.T) {
 			return err
 		},
 		"claim: a version past an INTEGER": func() error {
-			_, err := s.Claim(ctx, "e", map[string]uint64{"a": huge}, time.Minute, 1)
+			_, err := claim(ctx, s, "e", map[string]uint64{"a": huge}, time.Minute, 1)
 			return err
 		},
 		"signal: a version past an INTEGER": func() error {
@@ -124,7 +124,7 @@ func TestErrors(t *testing.T) {
 		},
 		// JSON, which keeps them, has no text but UTF-8.
 		"claim: a saga not UTF-8": func() error {
-			_, err := s.Claim(ctx, "e", map[string]uint64{"\xff": 0}, time.Minute, 1)
+			_, err := claim(ctx, s, "e", map[string]uint64{"\xff": 0}, time.Minute, 1)
 			return err
 		},
 		"signal: an event not UTF-8": func() error {
@@ -136,7 +136,7 @@ func TestErrors(t *testing.T) {
 		}
 	}
 	for _, sagas := range []map[string]uint64{nil, {"a": 0}} {
-		if got, err := s.Claim(ctx, "e", sagas, time.Minute, len(sagas)-1); got != nil || err != nil {
+		if got, err := claim(ctx, s, "e", sagas, time.Minute, len(sagas)-1); got != nil || err != nil {
 			t.Errorf("claim of none: %v %v", got, err)
 		}
 	}
@@ -156,7 +156,7 @@ func TestErrors(t *testing.T) {
 	if _, err := s.List(ctx, "a"); err == nil {
 		t.Error("list: a spoilt inbox was read")
 	}
-	if _, err := s.Claim(ctx, "e", map[string]uint64{"a": 0}, time.Minute, 1); err == nil {
+	if _, err := claim(ctx, s, "e", map[string]uint64{"a": 0}, time.Minute, 1); err == nil {
 		t.Error("claim: a spoilt inbox was read")
 	}
 	if after := table(t, db); after != before {
@@ -190,7 +190,7 @@ func TestMigrations(t *testing.T) {
 	s := on(t, db)
 	begin(t, s, "1")
 	must(t, s.Migrate(ctx)) // again: nothing to do
-	if _, ok, err := s.Get(ctx, "a", "1"); !ok || err != nil || version(db) != 1 {
+	if _, ok, err := s.Get(ctx, "a", "1"); !ok || err != nil || version(db) != 2 {
 		t.Fatal(ok, err, version(db))
 	}
 	// Tables a later version made are left as they are.
@@ -206,7 +206,7 @@ func TestMigrations(t *testing.T) {
 	_, err = by.ExecContext(ctx, s.Schema())
 	must(t, err)
 	begin(t, on(t, by), "1")
-	if schema(by) != schema(db) || version(by) != 1 {
+	if schema(by) != schema(db) || version(by) != 2 {
 		t.Fatalf("%s\n%s\nversion %d", schema(by), schema(db), version(by))
 	}
 
@@ -215,7 +215,7 @@ func TestMigrations(t *testing.T) {
 	_, err = fresh.ExecContext(ctx, `CREATE TABLE sagas_schema (version INTEGER NOT NULL) STRICT`)
 	must(t, err)
 	begin(t, on(t, fresh), "1")
-	if v := version(fresh); v != 1 {
+	if v := version(fresh); v != 2 {
 		t.Fatalf("version %d", v)
 	}
 
@@ -239,7 +239,7 @@ func TestMigrations(t *testing.T) {
 }
 
 // IDs are ordered by their bytes, as Go orders strings, and runs are claimed
-// oldest Wake first.
+// in the order they became due.
 func TestOrder(t *testing.T) {
 	s, ctx := on(t, modernc.open(t, file(t))), t.Context()
 	want := []string{"B", "a", "order-10", "order10", "é", "日"}
@@ -266,11 +266,191 @@ func TestOrder(t *testing.T) {
 	if got := ids(s.List(ctx, "a")); !slices.Equal(got, []string{"B", "a", "order-10", "order10", "signalled", "é", "日"}) {
 		t.Fatalf("list %q", got)
 	}
-	if got := ids(s.Claim(ctx, "e", map[string]uint64{"a": 0}, time.Minute, 4)); !slices.Equal(got, []string{"signalled", "order10", "B", "a"}) {
+	if got := ids(claim(ctx, s, "e", map[string]uint64{"a": 0}, time.Minute, 4)); !slices.Equal(got, []string{"order10", "B", "a", "order-10"}) {
 		t.Fatalf("claim %q", got)
 	}
-	if got := ids(s.Claim(ctx, "e", map[string]uint64{"a": 0}, time.Minute, 9)); !slices.Equal(got, []string{"order-10", "é", "日"}) {
+	if got := ids(claim(ctx, s, "e", map[string]uint64{"a": 0}, time.Minute, 9)); !slices.Equal(got, []string{"é", "日", "signalled"}) {
 		t.Fatalf("claim the rest: %q", got)
+	}
+}
+
+// A limit whose last slot was given by a clock since set back gives the next
+// one; its Spacing is kept all the same if that was within it.
+func TestAClockSetBack(t *testing.T) {
+	for name, tc := range map[string]struct {
+		ahead time.Duration
+		runs  int
+	}{
+		"by an hour":   {time.Hour, 1},
+		"by a moment":  {time.Second, 0},
+		"not set back": {-time.Minute, 0},
+		"long ago":     {-time.Hour, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			db := drivers[0].open(t, file(t))
+			s := on(t, db)
+			spaced := saga.Limit{Name: "spaced", Slots: 1, Spacing: 10 * time.Minute}
+			_, _, err := s.Create(ctx, saga.Record{Saga: "a", ID: "1", Limit: "spaced", Since: time.Now()})
+			must(t, err)
+			_, err = db.ExecContext(ctx, `UPDATE "sagas$limits" SET given = ?`, time.Now().Add(tc.ahead).UnixMicro())
+			must(t, err)
+			got, err := s.Claim(ctx, saga.ClaimSpec{Owner: "e", Lease: time.Minute, N: 1, Sagas: map[string]uint64{"a": 0}, Limits: []saga.Limit{spaced}})
+			must(t, err)
+			if len(got.Runs) != tc.runs || (got.Again > 0) != (tc.runs == 0) || got.Again > 2*spaced.Spacing {
+				t.Fatalf("claimed %q, again in %v", names(got.Runs), got.Again)
+			}
+		})
+	}
+}
+
+// everything asks s each thing a store does, of a run that waits for a slot
+// and of one that does not.
+func everything(t *testing.T, s saga.Store) {
+	t.Helper()
+	ctx := t.Context()
+	limit := saga.Limit{Name: "one", Slots: 2, Spacing: time.Hour}
+	spec := saga.ClaimSpec{Owner: "e", Lease: time.Minute, N: 10, Sagas: map[string]uint64{"a": 2}, Limits: []saga.Limit{limit},
+		Limited: map[string]map[string]string{"a": {"spends": "one"}}}
+	for _, r := range []saga.Record{
+		{Saga: "a", ID: "1", State: "spends", Limit: "one", Since: time.Now()},
+		{Saga: "a", ID: "2", State: "spends", Limit: "one", Since: time.Now()},
+		{Saga: "a", ID: "3", State: "rests", Wake: time.Now().Add(time.Hour)},
+	} {
+		_, created, err := s.Create(ctx, r)
+		if must(t, err); !created {
+			t.Fatal("not created")
+		}
+	}
+	must(t, s.Signal(ctx, "a", "3", saga.Signal{Event: "x", Payload: []byte("y")}))
+	got, err := s.Claim(ctx, spec)
+	must(t, err)
+	if ids := slices.Sorted(slices.Values(names(got.Runs))); !slices.Equal(ids, []string{"1", "3"}) || got.Again <= 0 {
+		t.Fatalf("claimed %q, again in %v", ids, got.Again)
+	}
+	for _, r := range got.Runs {
+		must(t, s.Renew(ctx, "a", r.ID, r.Epoch, time.Minute))
+		r.Owner, r.Status, r.Limit = "", saga.Stuck, ""
+		_, err := s.Save(ctx, r)
+		must(t, err)
+		must(t, s.Resume(ctx, "a", r.ID))
+	}
+	if got, err = s.Claim(ctx, spec); err != nil || len(got.Runs) != 2 {
+		t.Fatalf("resumed, claimed %q %v", names(got.Runs), err)
+	}
+	if all, err := s.List(ctx, "a"); err != nil || len(all) != 3 {
+		t.Fatalf("%q %v", names(all), err)
+	}
+}
+
+// A store's table may have any name that NewStore takes: those its queries
+// give to what they read are not among them.
+func TestAnyName(t *testing.T) {
+	for _, name := range []string{
+		"versions", "known", "free", "found", "priorities", "taken", "claimed", "gave", "named", "met", "run", "added", "up",
+		"c", "e", "f", "h", "k", "l", "p", "r", "s", "u", "v", "w", "select", "excluded", "new", "given", "limited",
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, err := sqlite.NewStore(drivers[0].open(t, file(t)), name)
+			must(t, err)
+			must(t, s.Migrate(t.Context()))
+			everything(t, s)
+		})
+	}
+}
+
+// A run signalled by a clock since set back is due all the same.
+func TestASignalFromAhead(t *testing.T) {
+	ctx := t.Context()
+	db := drivers[0].open(t, file(t))
+	s := on(t, db)
+	for _, r := range []saga.Record{{Saga: "a", ID: "waits"}, {Saga: "a", ID: "due", Wake: time.Now()}, {Saga: "a", ID: "timed", Wake: time.Now().Add(time.Hour)}} {
+		_, _, err := s.Create(ctx, r)
+		must(t, err)
+	}
+	must(t, s.Signal(ctx, "a", "waits", saga.Signal{Event: "x"}))
+	_, err := db.ExecContext(ctx, `UPDATE sagas SET since = since + 3600000000, updated_at = updated_at + 3600000000 WHERE id = 'waits'`)
+	must(t, err)
+	got, err := claim(ctx, s, "e", map[string]uint64{"a": 0}, time.Minute, 10)
+	if err != nil || !slices.Equal(names(got), []string{"due", "waits"}) {
+		t.Fatalf("claimed %q %v", names(got), err)
+	}
+}
+
+// Stores whose names are another's with more to it share a file.
+func TestStoresSideBySide(t *testing.T) {
+	db := drivers[0].open(t, file(t))
+	for _, name := range []string{"x_sagas", "x", "x_limits", "x_slots", "x_held", "x_raise"} {
+		s, err := sqlite.NewStore(db, name)
+		must(t, err)
+		must(t, s.Migrate(t.Context()))
+	}
+}
+
+// With tens of thousands of runs that wait, for a slot, a timer or their
+// turn, no claim reads the table through: each reads by its index what it
+// takes. A run of the highest priority is the first all the same.
+func TestClaimsReadByTheIndex(t *testing.T) {
+	for _, d := range []driver{modernc, drivers[3]} {
+		t.Run(d.String(), func(t *testing.T) {
+			ctx := t.Context()
+			db, f := openFaulty(t, d, file(t))
+			db.SetMaxOpenConns(1)
+			s := on(t, db)
+			now := time.Now()
+			for _, runs := range []struct {
+				kind, limited string
+				priority      saga.Priority
+				wake, since   any
+			}{
+				{"slot", "limit", 0, nil, now.Add(-time.Hour).UnixMicro()},
+				{"turn", "", saga.Low, now.Add(-time.Hour).UnixMicro(), now.Add(-time.Hour).UnixMicro()},
+				{"timer", "", 0, now.Add(time.Hour).UnixMicro(), now.Add(time.Hour).UnixMicro()},
+				// Their effects fail: they keep their places, and are not due.
+				{"failing", "", 0, now.Add(time.Hour).UnixMicro(), now.Add(-2 * time.Hour).UnixMicro()},
+			} {
+				_, err := db.ExecContext(ctx, `WITH RECURSIVE n (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM n WHERE n < 20000)
+INSERT INTO sagas (saga, id, saga_version, state, visit, effect_done, attempts, error, cause, status, owner, epoch, seen,
+	inbox, last_seq, revision, created_at, updated_at, priority, limited, wake, since, noted)
+SELECT 'a', ?1 || n, 0, 's', 1, 0, 0, '', '', 0, '', 0, 0, '[]', 0, 1, 0, 0, ?2, ?3, ?4, ?5, 1 FROM n`,
+					runs.kind, int(runs.priority), runs.limited, runs.wake, runs.since)
+				must(t, err)
+			}
+			_, _, err := s.Create(ctx, saga.Record{Saga: "a", ID: "first", Priority: saga.Highest, Wake: now})
+			must(t, err)
+
+			var asked []string
+			f.hooks.Store(&hooks{before: func(q string) error { asked = append(asked, q); return nil }})
+			limit := saga.Limit{Name: "limit", Slots: 3, Spacing: time.Hour}
+			start := time.Now()
+			got, err := claim(ctx, s, "e", map[string]uint64{"a": 0, "b": 0}, time.Minute, 10, limit)
+			took := time.Since(start)
+			f.hooks.Store(&hooks{})
+			if err != nil || len(got) != 10 || got[0].ID != "first" || got[1].Limit != "limit" || got[2].Priority != saga.Low {
+				t.Fatalf("%q %v", names(got), err)
+			}
+			for _, q := range asked {
+				if !strings.Contains(q, "json_each") || strings.HasPrefix(q, "INSERT") {
+					continue // of the transaction, or the connection
+				}
+				args := make([]any, 9)
+				for !strings.Contains(q, fmt.Sprintf("?%d", len(args))) {
+					args = args[1:]
+				}
+				rows, err := db.QueryContext(ctx, `EXPLAIN QUERY PLAN `+q, args...)
+				must(t, err)
+				for rows.Next() {
+					var id, parent, unused int
+					var step string
+					must(t, rows.Scan(&id, &parent, &unused, &step))
+					if strings.HasPrefix(step, "SCAN r") || strings.HasPrefix(step, "SCAN h") || strings.HasPrefix(step, "SCAN sagas") {
+						t.Errorf("a claim reads the table through: %s\n%s", step, q)
+					}
+				}
+				must(t, rows.Err())
+			}
+			t.Logf("a claim took %v, of %d statements", took, len(asked))
+		})
 	}
 }
 
@@ -281,7 +461,7 @@ func TestTakenSignalsMakeNothingDue(t *testing.T) {
 	_, _, err := s.Create(ctx, saga.Record{Saga: "a", ID: "1"})
 	must(t, err)
 	must(t, s.Signal(ctx, "a", "1", saga.Signal{Event: "x"}))
-	got, err := s.Claim(ctx, "e", map[string]uint64{"a": 0}, time.Minute, 1)
+	got, err := claim(ctx, s, "e", map[string]uint64{"a": 0}, time.Minute, 1)
 	if err != nil || len(got) != 1 {
 		t.Fatal(got, err)
 	}
@@ -290,7 +470,7 @@ func TestTakenSignalsMakeNothingDue(t *testing.T) {
 	if r, err = s.Save(ctx, r); err != nil || r.Owner != "" || !r.LeaseUntil.IsZero() {
 		t.Fatalf("let go: %+v %v", r, err)
 	}
-	if got, err := s.Claim(ctx, "e", map[string]uint64{"a": 0}, time.Minute, 1); err != nil || len(got) != 0 {
+	if got, err := claim(ctx, s, "e", map[string]uint64{"a": 0}, time.Minute, 1); err != nil || len(got) != 0 {
 		t.Fatalf("claimed with nothing waiting: %v %v", got, err)
 	}
 	must(t, s.Signal(ctx, "a", "1", saga.Signal{Event: "y"}))
@@ -334,7 +514,7 @@ func TestAtOnce(t *testing.T) {
 				}
 				wg.Go(func() { // the engine: it ends with nothing due
 					for busy := true; busy || consumed.Load() < stores*runs*signals; {
-						got, err := s.Claim(ctx, "e", map[string]uint64{"a": 0}, time.Minute, 3)
+						got, err := claim(ctx, s, "e", map[string]uint64{"a": 0}, time.Minute, 3)
 						if err != nil {
 							t.Error(err)
 							return
@@ -524,4 +704,10 @@ func TestEnginesBesideTheApplication(t *testing.T) {
 			t.Errorf("%d steps done, of %d", n, 2*runs)
 		}
 	})
+}
+
+// claim asks s for up to n runs of sagas, under limits, each for ttl.
+func claim(ctx context.Context, s saga.Store, owner string, sagas map[string]uint64, ttl time.Duration, n int, limits ...saga.Limit) ([]saga.Record, error) {
+	got, err := s.Claim(ctx, saga.ClaimSpec{Owner: owner, Lease: ttl, N: n, Sagas: sagas, Limits: limits})
+	return got.Runs, err
 }

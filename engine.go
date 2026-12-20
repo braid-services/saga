@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"braid.services/proc"
 )
@@ -37,6 +39,7 @@ type Config struct {
 	// millisecond.
 	Lease time.Duration
 	// Concurrency is how many runs the engine works on at once. Default 64.
+	// A run that waits, for a slot of a Limit too, is not one of them.
 	Concurrency int
 }
 
@@ -48,6 +51,7 @@ type Saga interface {
 	sagaName() string
 	sagaVersion() uint64
 	validate() error
+	limits() map[string]Limit
 	work(ctx context.Context, e *Engine, p *proc.Process[proto.Message], r Record)
 }
 
@@ -60,6 +64,10 @@ type Engine struct {
 	// versions is the sagas the engine runs, and the version of each here:
 	// what it claims.
 	versions map[string]uint64
+	// limits are those its sagas' effects are under, each once, and limited
+	// the name of each such effect's, by saga and state.
+	limits  []Limit
+	limited map[string]map[string]string
 	// pid is the engine's process, set by its loop before it claims a run.
 	pid atomic.Pointer[proc.PID]
 	// working is the runs at work, "saga/id" by their processes, each until
@@ -83,18 +91,31 @@ func Start(n *proc.Node, cfg Config, sagas ...Saga) (*Engine, error) {
 		cfg.Poll < 0 || cfg.Concurrency < 0 { //nomutant:conditionals-boundary 0 is a default, set above
 		return nil, errors.New("saga: Config.Poll and Concurrency must not be negative, and Lease is at least a millisecond")
 	}
-	e := &Engine{n: n, cfg: cfg, sagas: map[string]Saga{}, versions: map[string]uint64{}, working: map[proc.PID]string{}}
+	e := &Engine{n: n, cfg: cfg, sagas: map[string]Saga{}, versions: map[string]uint64{},
+		limited: map[string]map[string]string{}, working: map[proc.PID]string{}}
 	var errs []error
+	limits := map[string]Limit{}
 	for _, s := range sagas {
 		if _, dup := e.sagas[s.sagaName()]; dup {
 			errs = append(errs, fmt.Errorf("saga: two sagas named %q", s.sagaName()))
 		}
 		e.sagas[s.sagaName()], e.versions[s.sagaName()] = s, s.sagaVersion()
 		errs = append(errs, s.validate())
+		under := map[string]string{}
+		for state, l := range s.limits() {
+			if same, ok := limits[l.Name]; ok && same != l {
+				errs = append(errs, fmt.Errorf("saga %s: two limits named %q: %+v and %+v", s.sagaName(), l.Name, same, l))
+			}
+			limits[l.Name], under[state] = l, l.Name
+		}
+		if len(under) > 0 {
+			e.limited[s.sagaName()] = under
+		}
 	}
 	if err := errors.Join(errs...); err != nil {
 		return nil, err
 	}
+	e.limits = slices.SortedFunc(maps.Values(limits), func(a, b Limit) int { return cmp.Compare(a.Name, b.Name) })
 	addr, err := n.Spawn(e.loop, proc.WithName(cfg.Name), proc.WithLabel("saga engine"),
 		proc.WithInspect(e.inspect))
 	if err != nil {
@@ -122,6 +143,12 @@ func (e *Engine) nudge() {
 	_ = proc.AddrOf[*emptypb.Empty](e.PID()).Send(context.Background(), e.n, &emptypb.Empty{})
 }
 
+// outdated has the engine warn, once, that the runs of saga begun here are a
+// newer version's.
+func (e *Engine) outdated(saga string) {
+	_ = proc.AddrOf[*wrapperspb.StringValue](e.PID()).Send(context.Background(), e.n, wrapperspb.String(saga))
+}
+
 // wakeAt has the engine ask the store at t, when a run it let go is due,
 // rather than at the tick after.
 func (e *Engine) wakeAt(t time.Time) {
@@ -129,12 +156,19 @@ func (e *Engine) wakeAt(t time.Time) {
 }
 
 // inspect is what the engine shows the Inspector: each saga it runs, with
-// its version here, how many runs it works on, and each of them, "run
-// saga/id", with its process.
+// its version here, each limit they are under, with its slots and spacing
+// here, how many runs it works on, and each of them, "run saga/id", with its
+// process.
 func (e *Engine) inspect() map[string]string {
 	out := map[string]string{"working": strconv.Itoa(len(e.working))}
 	for name, v := range e.versions {
 		out["saga "+name] = "v" + strconv.FormatUint(v, 10)
+	}
+	for _, l := range e.limits {
+		out["limit "+l.Name] = strconv.Itoa(l.Slots)
+		if l.Spacing > 0 {
+			out["limit "+l.Name] += ", " + l.Spacing.String() + " apart"
+		}
 	}
 	for pid, run := range e.working {
 		out["run "+run] = pid.String()
@@ -143,28 +177,33 @@ func (e *Engine) inspect() map[string]string {
 }
 
 // loop is the engine's process: it claims what is due, on a tick, when
-// nudged, at the time a run it let go said it would be due, if that is
-// within the tick, and when a run's work ends while it is full. It keeps
-// the runs at work until the Downs of their processes. It answers a call
-// with an error: it takes none.
+// nudged, at the time a run it let go said it would be due, or the store
+// that a slot may be given, if that is within the tick, and when a run's
+// work ends while it is full. It keeps the runs at work until the Downs of
+// their processes. It answers a call with an error: it takes none.
 func (e *Engine) loop(p *proc.Process[proto.Message]) error {
 	pid := p.PID()
 	e.pid.Store(&pid)
 	var wakes []time.Time // when the runs let go are due, soonest first
+	outdated := map[string]bool{}
 	for {
 		// Read before the claim: a wake the store's clock has not reached
 		// by then is kept.
 		now := time.Now()
 		wakes = slices.DeleteFunc(wakes, func(t time.Time) bool { return !t.After(now) })
-		e.claim(p, e.cfg.Concurrency-len(e.working))
+		again := e.claim(p, e.cfg.Concurrency-len(e.working))
 		// The store is asked again at the tick, at the soonest wake, by its
 		// own clock, or once nudged, or once a run ends with the engine
 		// full: never sooner, so a store whose clock runs ahead of this one
 		// is not asked again and again for a run due by its clock only.
-		next := time.Now().Add(e.cfg.Poll)
+		asked := time.Now()
+		next := asked.Add(e.cfg.Poll)
 		due := false
 		for {
 			at := next
+			if again > 0 {
+				at = soonest(at, asked.Add(again))
+			}
 			if len(wakes) > 0 {
 				at = soonest(at, wakes[0])
 			}
@@ -179,7 +218,7 @@ func (e *Engine) loop(p *proc.Process[proto.Message]) error {
 			if err != nil {
 				return err
 			}
-			switch at, ok := m.Body.(*timestamppb.Timestamp); {
+			switch {
 			case m.Down != nil:
 				if len(e.working) >= e.cfg.Concurrency {
 					due = true // a place came free
@@ -187,23 +226,32 @@ func (e *Engine) loop(p *proc.Process[proto.Message]) error {
 				delete(e.working, m.Down.PID)
 			case m.IsCall():
 				_ = m.Reply(nil, errNoCalls)
-			case ok:
-				if at.AsTime().Before(next) { // later than that, the tick is in time
-					i, _ := slices.BinarySearchFunc(wakes, at.AsTime(), time.Time.Compare)
-					wakes = slices.Insert(wakes, i, at.AsTime())
+			default:
+				switch body := m.Body.(type) {
+				case *timestamppb.Timestamp:
+					if at := body.AsTime(); at.Before(next) { // later than that, the tick is in time
+						i, _ := slices.BinarySearchFunc(wakes, at, time.Time.Compare)
+						wakes = slices.Insert(wakes, i, at)
+					}
+				case *wrapperspb.StringValue:
+					if saga := body.Value; !outdated[saga] {
+						outdated[saga] = true
+						p.Log().Warn("saga: runs begun here are left to a newer version", "saga", saga, "version", e.versions[saga])
+					}
+				default: // a nudge
+					due = true
 				}
-			default: // a nudge
-				due = true
 			}
 		}
 	}
 }
 
 // claim takes up to n due runs and starts a process for each, which works
-// on it until its Down.
-func (e *Engine) claim(p *proc.Process[proto.Message], n int) {
+// on it until its Down. It returns how long to wait for a slot that only its
+// limit's Spacing keeps back, 0 for none.
+func (e *Engine) claim(p *proc.Process[proto.Message], n int) (again time.Duration) {
 	if n <= 0 || p.Context().Err() != nil {
-		return
+		return 0
 	}
 	// A claim the store made as the node stops comes back, to be let go,
 	// rather than ending with ctx and leaving its runs to their leases.
@@ -211,14 +259,16 @@ func (e *Engine) claim(p *proc.Process[proto.Message], n int) {
 	defer done()
 	// A lease is counted from before the call, by this clock, not the store's.
 	claimed := time.Now()
-	runs, err := e.cfg.Store.Claim(ctx, e.n.ID().Name, e.versions, e.cfg.Lease, n)
+	got, err := e.cfg.Store.Claim(ctx, ClaimSpec{
+		Owner: e.n.ID().Name, Lease: e.cfg.Lease, N: n, Sagas: e.versions, Limits: e.limits, Limited: e.limited,
+	})
 	if err != nil {
 		if p.Context().Err() == nil { // not cut short by the stop
 			p.Log().Warn("saga: claim", "err", err)
 		}
-		return
+		return 0
 	}
-	for i, r := range runs {
+	for i, r := range got.Runs {
 		addr, _, err := p.SpawnMonitor(func(w *proc.Process[proto.Message]) error {
 			e.work(w, r, claimed)
 			return nil
@@ -226,11 +276,12 @@ func (e *Engine) claim(p *proc.Process[proto.Message], n int) {
 		if err != nil {
 			// It fails only once the engine is told to exit or its node
 			// stops, which may have let r go just before the claim took it.
-			e.letGo(ctx, runs[i:]...)
-			return
+			e.letGo(ctx, got.Runs[i:]...)
+			return 0
 		}
 		e.working[addr.PID()] = r.Saga + "/" + r.ID
 	}
+	return got.Again
 }
 
 // outlive returns a context that ends d after parent does, or when done is
@@ -330,9 +381,9 @@ func (e *Engine) save(ctx context.Context, p *proc.Process[proto.Message], r *Re
 	}
 }
 
-// release saves r and lets the run go: it has no work until its Wake, or a
-// signal.
-func (e *Engine) release(ctx context.Context, p *proc.Process[proto.Message], r *Record) {
+// release saves r and lets the run go: it has no work until at, zero for
+// never, a signal, or a slot.
+func (e *Engine) release(ctx context.Context, p *proc.Process[proto.Message], r *Record, at time.Time) {
 	r.Owner, r.LeaseUntil = "", time.Time{}
 	if !e.save(ctx, p, r) || r.Status != Active {
 		return
@@ -340,8 +391,8 @@ func (e *Engine) release(ctx context.Context, p *proc.Process[proto.Message], r 
 	switch {
 	case r.unseen(): // a signal came meanwhile
 		e.nudge()
-	case !r.Wake.IsZero() && time.Until(r.Wake) < e.cfg.Poll: //nomutant:conditionals-boundary the loop keeps only a wake before its tick
-		e.wakeAt(r.Wake)
+	case !at.IsZero() && time.Until(at) < e.cfg.Poll: //nomutant:conditionals-boundary the loop keeps only a wake before its tick
+		e.wakeAt(at)
 	}
 }
 
@@ -356,23 +407,36 @@ func soonest(a, b time.Time) time.Time {
 // work takes a run its engine has claimed as far as it goes: through the
 // effects of the states it enters, the signals its machine takes and its
 // timer, until it waits, ends, is stuck, or is lost. It saves before each
-// effect, so that what came before is kept, and when it lets the run go.
+// effect, so that what came before is kept, and when it lets the run go. A
+// run whose effect is under a limit, and that has no slot of it, it lets go,
+// to be claimed with one: with r.Limit set, r has the slot.
 func (d *Definition[S, D]) work(ctx context.Context, e *Engine, p *proc.Process[proto.Message], r Record) {
 	r.SagaVersion = max(r.SagaVersion, d.version)
 	unsaved := false
+	// The slot it came with is free once the run is saved without it, or let
+	// go, and one it comes to wait for may be: the engine asks who is next.
+	ask := r.Limit != ""
+	// Its timer has come by the store's clock, and not yet by this one: the
+	// store would give it again at once.
+	early := !r.unseen() && r.Wake.After(time.Now())
+	defer func() {
+		if ask {
+			e.nudge()
+		}
+	}()
 	for ctx.Err() == nil {
 		if r.SagaVersion > d.version {
 			// A newer program signalled it since it was claimed: the run is
 			// that program's now, its signals with it.
-			e.release(ctx, p, &r)
+			e.release(ctx, p, &r, time.Time{})
 			return
 		}
 		now := time.Now()
 		st, data, err := d.decode(&r)
 		if err != nil {
 			// Its version says this program can read it, and it cannot.
-			r.Status, r.Error, r.Wake = Stuck, err.Error(), time.Time{}
-			e.release(ctx, p, &r)
+			r.Status, r.Error, r.Wake, r.Limit = Stuck, err.Error(), time.Time{}, ""
+			e.release(ctx, p, &r, time.Time{})
 			return
 		}
 		effect := d.effects[st]
@@ -381,34 +445,62 @@ func (d *Definition[S, D]) work(ctx context.Context, e *Engine, p *proc.Process[
 		// it; once it has, a signal or the timer may come before its next
 		// attempt.
 		entered := pending && r.Attempts == 0
+		limit := ""
+		if pending {
+			limit = d.limitOf(st)
+		}
+		if r.Limit != limit {
+			// It has no slot, or one of a limit that its effect, if it has one
+			// to run, is under no more. It is due if its owner dies.
+			r.Limit, r.Wake, unsaved = "", now, true
+		}
+		// With a slot, the store's clock has said that it is time.
+		ready := pending && r.Limit == limit && (limit != "" || !r.RetryAt.After(now))
 		switch {
 		case d.m.ends(st):
 			r.Status, r.Wake, r.RetryAt, r.Deadline = Done, time.Time{}, time.Time{}, time.Time{}
-			e.release(ctx, p, &r)
+			e.release(ctx, p, &r, time.Time{})
 			return
 		case !entered && d.takeSignal(p, &r, st, data, now):
 			unsaved = true
 		case !entered && !r.Deadline.IsZero() && !r.Deadline.After(now):
 			d.timeout(&r, st, now)
 			unsaved = true
-		case pending && !r.RetryAt.After(now) && !unsaved:
+		case ready && !unsaved:
 			if !d.run(ctx, e, p, &r, st, data, effect) {
 				return
 			}
 			unsaved = true
-		case pending && !r.RetryAt.After(now):
+		case ready:
 			// Saved before the effect, and looked at again: the save brings
 			// the signals that came.
 			if !e.save(ctx, p, &r) {
 				return
 			}
 			unsaved = false
-		default: // it waits: for its next attempt, its timer, or a signal
-			r.Wake = r.Deadline
-			if pending {
-				r.Wake = soonest(r.Wake, r.RetryAt)
+			if ask && r.Limit == "" {
+				ask = false
+				e.nudge()
 			}
-			e.release(ctx, p, &r)
+		default: // it waits: for its next attempt, a slot, its timer, or a signal
+			r.Wake, r.Limit = r.Deadline, limit
+			switch {
+			case !pending:
+				r.Since = time.Time{} // its place is taken when it is woken
+			case limit == "":
+				r.Wake = soonest(r.Wake, r.RetryAt)
+			case entered: // nothing but the effect moves it on
+				ask = true
+				r.Wake = time.Time{}
+				if n := len(r.Inbox); n > 0 {
+					r.Seen = max(r.Seen, r.Inbox[n-1].Seq)
+				}
+			}
+			at := r.Wake
+			if !r.RetryAt.IsZero() && (!early || r.RetryAt.After(now)) { // with a Limit, Wake is not that
+				at = soonest(at, r.RetryAt)
+			}
+			e.release(ctx, p, &r, at)
 			return
 		}
 	}
@@ -501,6 +593,7 @@ func (d *Definition[S, D]) run(ctx context.Context, e *Engine, p *proc.Process[p
 	if ctx.Err() != nil {
 		return false // told to exit, or the run is another's: nothing is saved
 	}
+	r.Limit = "" // its slot was for this attempt
 	now := time.Now()
 	var b []byte
 	if err == nil {
@@ -539,6 +632,6 @@ func (d *Definition[S, D]) run(ctx context.Context, e *Engine, p *proc.Process[p
 		}
 	}
 	r.Status, r.Wake, r.RetryAt = Stuck, time.Time{}, time.Time{}
-	e.release(ctx, p, r)
+	e.release(ctx, p, r, time.Time{})
 	return false
 }

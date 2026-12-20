@@ -9,11 +9,14 @@
 // or Stay, between states of any comparable type, on events NewEvent makes.
 // Do gives a state its Effect, which fires the event that moves the run on;
 // Accept and AcceptSignal name the events a run takes from outside, which
-// Signal and Notify send; After gives a state a timer.
+// Signal and Notify send; After gives a state a timer. Under puts an effect
+// under a Limit, which bounds how many runs are in such effects at once, of
+// all the sagas and engines that share a store.
 //
 // Start runs sagas on a node, from a store. Engines on several nodes that
 // share a store share the runs: each claims those that are due for a lease,
-// and spawns a process, labelled saga:<name>, for each run it works on.
+// the highest Priority first and then the one ready longest, and spawns a
+// process, labelled saga:<name>, for each run it works on.
 // Nothing is replayed: after a crash, the code that runs is the effect of
 // the state the record is in. An effect runs at least once, every attempt of
 // one visit to a state with the same Run.Key, which its ctx carries to every

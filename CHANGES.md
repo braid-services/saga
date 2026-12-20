@@ -1,5 +1,167 @@
 # Changes
 
+## v0.7.0 (unreleased)
+
+Priorities of runs, and limits on how many are at a step at once, on all the
+nodes that share a store. Of every module: `braid.services/saga/postgres` and
+`braid.services/saga/sqlite` v0.7.0 require saga v0.7.0, whose `Store` and
+`Record` are new.
+
+```sh
+go get braid.services/saga@v0.7.0
+go get braid.services/saga/postgres@v0.7.0   # or
+go get braid.services/saga/sqlite@v0.7.0
+```
+
+Programs on v0.6.0 and v0.7.0 can share a store while the new one is rolled
+out, once its tables are migrated (below). Raise a saga's
+[`Version`](README.md#two-versions-of-a-program) in the program that puts one
+of its effects under a limit: the limit then holds beside programs on v0.6.0
+too, which are given no more of that saga's runs. They are not given them
+either when they are all that is left, so going back to v0.6.0 from there
+takes a step more: see [postgres/README.md](postgres/README.md#going-back) or
+[sqlite/README.md](sqlite/README.md#going-back). A program on v0.6.0 takes the
+runs of other sagas in its own order, whatever their priorities.
+
+### Breaking
+
+- **The order of claims.** Of the runs that are due, an engine takes the one
+  that became ready first, by its `Begin`, its timer, a signal or `Resume`,
+  and no longer the one with the earliest `Wake`. A run that its engine
+  stopped in the middle of, or whose effect failed, goes on before those begun
+  after it, where it went behind all that were waiting. A run with a signal is
+  no longer before all others. `Record.Since` is that time.
+- **A `Store` of your own** changes: `Claim` takes a `ClaimSpec` and returns a
+  `Claimed`, orders by `Priority` and `Since`, and gives the slots of limits;
+  `Record` has `Priority`, `Since` and `Limit`, which `Create` and `Save`
+  keep; `Renew` refuses a slot whose lease has ended. The
+  [`Store`](saga.go) says it all, and `sagatest.Store` checks it.
+  `Claim(ctx, owner, sagas, ttl, n)` is now
+  `Claim(ctx, saga.ClaimSpec{Owner: owner, Sagas: sagas, Lease: ttl, N: n})`.
+- **`Definition.Begin` takes options**, so a func value or an interface made
+  of it has another type. Calls are as they were.
+- **The tables of both stores** are at version 2. `Migrate` takes them there.
+  An application that applies `Schema` with its own migrations applies, on
+  tables made by v0.6.0 or before, what is under [Migrating by
+  hand](#migrating-by-hand). In PostgreSQL it writes the whole table anew, and
+  keeps every other statement from it meanwhile; engines try again what fails,
+  and one whose leases end meanwhile runs its effects again. A program whose
+  role does not own the tables needs grants on the two new ones before it runs
+  v0.7.0: [postgres/README.md](postgres/README.md#the-tables) lists them.
+
+### Added
+
+- `Definition.Priority`, and `WithPriority` for one `Begin`: `Lowest`, `Low`,
+  `Normal`, `High` or `Highest`. The order is strict: a lower run waits while
+  any higher is ready.
+- `Limit`, and the option `Under` of `Do`, `Step` and `Undo`: no more than
+  `Limit.Slots` runs are in the effects under it at once, of all the sagas and
+  engines that share the store, and slots are given at least `Limit.Spacing`
+  apart. A run that waits for a slot takes no process, lease or place of
+  `Concurrency`. [README](README.md#limits).
+- A warning in the log when the runs an engine's program begins are a newer
+  version's, since the saga came under a limit there.
+- `Snapshot.Limit`, the limit a run waits for a slot of, or has one of; and
+  `limit <name>` in the engine's inspect map.
+
+### Migrating by hand
+
+For the table `braid_sagas`, in one transaction. In PostgreSQL:
+
+```sql
+ALTER TABLE "braid_sagas"
+	ADD COLUMN priority smallint NOT NULL DEFAULT 0,
+	ADD COLUMN since    timestamptz,
+	ADD COLUMN limited  text COLLATE "C" NOT NULL DEFAULT '',
+	-- How often the run had been saved or resumed when since and limited were
+	-- written: a program that knows of neither leaves them behind.
+	ADD COLUMN noted    bigint NOT NULL DEFAULT 0;
+ALTER TABLE "braid_sagas"
+	-- The limit the run waits for a slot of, or holds one of while it has an
+	-- owner; '' for none.
+	ADD COLUMN under text COLLATE "C" GENERATED ALWAYS AS
+		(CASE WHEN noted = revision - epoch - last_seq THEN limited ELSE '' END) STORED,
+	-- The run's place: its since, or, as a program that writes none left it,
+	-- when it became due.
+	ADD COLUMN place timestamptz GENERATED ALWAYS AS
+		(LEAST(CASE WHEN noted = revision - epoch - last_seq THEN since END, wake,
+			CASE WHEN (inbox->-1->>'seq')::bigint > seen THEN updated_at END)) STORED,
+	-- When a run that waits for a slot may have one.
+	ADD COLUMN ready timestamptz GENERATED ALWAYS AS
+		(COALESCE(GREATEST(lease_until, retry_at), '-infinity'::timestamptz)) STORED;
+DROP INDEX "braid_sagas_due";
+CREATE INDEX "braid_sagas_due" ON "braid_sagas" (saga, priority, place, id, due)
+	WHERE status = 0 AND due IS NOT NULL;
+CREATE INDEX "braid_sagas$signalled" ON "braid_sagas" (saga, priority DESC, place, id)
+	WHERE status = 0 AND due = '-infinity';
+CREATE INDEX "braid_sagas$slots" ON "braid_sagas" (under, saga, priority DESC, place, id, ready)
+	WHERE status = 0 AND under <> '';
+CREATE INDEX "braid_sagas$held" ON "braid_sagas" (under, lease_until) WHERE under <> '' AND owner <> '';
+CREATE TABLE "braid_sagas$limits" (
+	name  text COLLATE "C" PRIMARY KEY,
+	given timestamptz
+);
+CREATE TABLE "braid_sagas$sagas" (
+	saga    text COLLATE "C" PRIMARY KEY,
+	version bigint NOT NULL,
+	-- The last version that claimed, and the limits of its states: the same,
+	-- at each from the least on.
+	met     bigint NOT NULL,
+	states  jsonb NOT NULL
+);
+GRANT SELECT (saga, version) ON "braid_sagas$sagas" TO PUBLIC;
+CREATE OR REPLACE FUNCTION "braid_sagas$raise"() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	-- Found by the table's schema, whatever the session's search_path.
+	EXECUTE format('SELECT GREATEST($1, (SELECT version FROM %I.%I WHERE saga = $2))', TG_TABLE_SCHEMA, 'braid_sagas$sagas')
+		INTO NEW.saga_version USING NEW.saga_version, NEW.saga;
+	RETURN NEW;
+END
+$$;
+CREATE TRIGGER "braid_sagas$raise" BEFORE INSERT ON "braid_sagas"
+	FOR EACH ROW EXECUTE FUNCTION "braid_sagas$raise"();
+UPDATE "braid_sagas_schema" SET version = 2;
+```
+
+In SQLite:
+
+```sql
+ALTER TABLE "braid_sagas" ADD COLUMN priority INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE "braid_sagas" ADD COLUMN since INTEGER;
+ALTER TABLE "braid_sagas" ADD COLUMN limited TEXT NOT NULL DEFAULT '';
+ALTER TABLE "braid_sagas" ADD COLUMN noted INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE "braid_sagas" ADD COLUMN under TEXT GENERATED ALWAYS AS
+	(CASE WHEN noted = revision - epoch - last_seq THEN limited ELSE '' END) VIRTUAL;
+ALTER TABLE "braid_sagas" ADD COLUMN place INTEGER GENERATED ALWAYS AS
+	(nullif(min(ifnull(CASE WHEN noted = revision - epoch - last_seq THEN since END, 9223372036854775807), ifnull(wake, 9223372036854775807),
+		CASE WHEN json_extract(inbox, '$[#-1].seq') > seen THEN updated_at ELSE 9223372036854775807 END), 9223372036854775807)) VIRTUAL;
+ALTER TABLE "braid_sagas" ADD COLUMN ready INTEGER GENERATED ALWAYS AS
+	(max(ifnull(lease_until, 0), ifnull(retry_at, 0))) VIRTUAL;
+DROP INDEX "braid_sagas_due";
+CREATE INDEX "braid_sagas_due" ON "braid_sagas" (saga, priority, place, id, due)
+	WHERE status = 0 AND due IS NOT NULL;
+CREATE INDEX "braid_sagas$signalled" ON "braid_sagas" (saga, priority DESC, place, id)
+	WHERE status = 0 AND due = 0;
+CREATE INDEX "braid_sagas$slots" ON "braid_sagas" (under, saga, priority DESC, place, id, ready)
+	WHERE status = 0 AND under <> '';
+CREATE INDEX "braid_sagas$held" ON "braid_sagas" (under, lease_until) WHERE under <> '' AND owner <> '';
+CREATE TABLE "braid_sagas$limits" (name TEXT PRIMARY KEY NOT NULL, given INTEGER) STRICT;
+CREATE TABLE "braid_sagas$sagas" (
+	saga    TEXT PRIMARY KEY NOT NULL,
+	version INTEGER NOT NULL,
+	-- The last version that claimed, and the limits of its states, as JSON:
+	-- the same, at each from the least on.
+	met     INTEGER NOT NULL,
+	states  TEXT NOT NULL
+) STRICT;
+CREATE TRIGGER "braid_sagas$raise" AFTER INSERT ON "braid_sagas"
+	WHEN NEW.saga_version < (SELECT version FROM "braid_sagas$sagas" WHERE saga = NEW.saga)
+BEGIN
+	UPDATE "braid_sagas" SET saga_version = (SELECT version FROM "braid_sagas$sagas" WHERE saga = NEW.saga) WHERE rowid = NEW.rowid;
+END;
+UPDATE "braid_sagas_schema" SET version = 2;
+```
+
 ## sqlite/v0.6.0 (2026-12-19)
 
 The first release of [`braid.services/saga/sqlite`](sqlite/README.md), a

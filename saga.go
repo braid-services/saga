@@ -62,9 +62,22 @@ type Record struct {
 	Cause string
 
 	Status Status
-	// Wake is when the run is next due: the sooner of RetryAt and Deadline
-	// when its owner let it go. Zero is never. A signal its owner has not
-	// seen makes a run due whatever its Wake.
+	// Priority is the run's as it was begun, and Since its place among the
+	// runs of that priority, the earliest first: when it became ready, by
+	// its Begin, its timer, a signal or a Resume. It keeps its place from
+	// there on, from state to state, between the attempts of an effect and
+	// while it waits for a slot, until it waits for a timer or a signal
+	// again. A Since of zero, or past a Wake that is set, is the Wake.
+	Priority Priority
+	Since    time.Time
+	// Limit is the Limit, by Name, that the state's effect is Under, until
+	// it has run: a run with an owner holds a slot of it, and one with none
+	// waits for a slot, from RetryAt on.
+	Limit string
+	// Wake is when the run is next due, with no slot: the sooner of RetryAt
+	// and Deadline when its owner let it go, or Deadline if it waits for a
+	// slot. Zero is never. A signal its owner has not seen makes a run due
+	// whatever its Wake.
 	Wake time.Time
 	// RetryAt is when the effect, having failed, is next tried; zero if it
 	// is not waiting for that.
@@ -107,6 +120,29 @@ type Signal struct {
 // that repeats itself can fill it.
 const MaxInbox = 64
 
+// ClaimSpec is what an engine asks of Store.Claim.
+type ClaimSpec struct {
+	Owner string        // the engine
+	Lease time.Duration // how long each run is claimed for
+	N     int           // how many runs, at most
+	// Sagas are the sagas the engine runs, and the version it has of each.
+	Sagas map[string]uint64
+	// Limits are those its sagas' effects are Under, and Limited the name of
+	// each such effect's, by saga and state.
+	Limits  []Limit
+	Limited map[string]map[string]string
+}
+
+// Claimed is what Store.Claim answers.
+type Claimed struct {
+	Runs []Record
+	// Again is how long it is until a Claim may have more to give: a run that
+	// waits for a slot that is free, and that the limit's Spacing keeps back
+	// now; or, at once, runs that the store has not looked at. 0 if it knows
+	// of none.
+	Again time.Duration
+}
+
 // consume takes the i'th signal out of the inbox, for the owner and, at its
 // next Save, for the store.
 func (r *Record) consume(i int) {
@@ -135,34 +171,59 @@ func (r *Record) unseen() bool {
 type Store interface {
 	// Create adds r, unless its saga has a run with its ID: then it returns
 	// that run, and false. The run added has no owner, lease, epoch or
-	// signals, and a Seen of 0, whatever r says.
+	// signals, and a Seen of 0, whatever r says; with a Limit, it waits for a
+	// slot.
 	Create(ctx context.Context, r Record) (Record, bool, error)
-	// Claim gives owner up to n runs that are due, each for ttl, of the sagas
-	// named in sagas, whose SagaVersion is no more than the version given
-	// there. A run is due if it is Active, has no owner or one whose lease
-	// ended, and its Wake has come or it holds a signal past its Seen. Claim
-	// raises each one's Epoch, and returns them oldest Wake first.
-	Claim(ctx context.Context, owner string, sagas map[string]uint64, ttl time.Duration, n int) ([]Record, error)
+	// Claim gives c.Owner up to c.N runs, each for c.Lease, of c.Sagas, whose
+	// SagaVersion is no more than the version given there. Only an Active run
+	// is claimed that has no owner, or one whose lease ended, and
+	//
+	//   - is due: its Wake has come, or it holds a signal past its Seen; or
+	//   - waits for a slot, its RetryAt is past, and c.Limits has its Limit,
+	//     with a slot free and its Spacing gone by since the last was given.
+	//     A slot is free while fewer than Slots runs, of whatever saga, have
+	//     the Limit, an owner and a lease that has not ended; or
+	//   - waits for a slot, its RetryAt is past, and c.Limits does not have
+	//     its Limit: its saga has changed.
+	//
+	// Of those, it takes the highest Priority first, then the earliest Since,
+	// then by saga and ID, and returns them so. It raises each one's Epoch.
+	// A run claimed for a slot keeps its Limit: it holds the slot until a
+	// Save takes the Limit from it or lets it go, or its lease ends. One that
+	// waited for a slot and was claimed with none has no Limit, and a Wake of
+	// now, so that it is due if its owner dies. Claims made at once, by
+	// whatever programs, never give more than Slots.
+	//
+	// The first Claim with a saga in c.Limited at its version takes that saga
+	// from the programs of lower versions, which would run those effects with
+	// no slot, unless the last such version was one lower and had the same in
+	// c.Limited: it raises the SagaVersion of every run of it that is not Done,
+	// and of every one begun later, to that version, and a run one of them is
+	// at work on, in a state of c.Limited, holds a slot of its limit until
+	// they save it or let it go, or its lease ends.
+	Claim(ctx context.Context, c ClaimSpec) (Claimed, error)
 	// Save writes the state of a run its caller owns: every field but its
-	// lease, Inbox, CreatedAt and Revision, and its SagaVersion only if r's
-	// is higher: a signal may have raised it since the caller read it. It
-	// removes the signals in r.Consumed. The lease stays as Claim and Renew
+	// lease, Priority, Inbox, CreatedAt and Revision, and its SagaVersion
+	// only if r's is higher: a signal may have raised it since the caller
+	// read it. It removes the signals in r.Consumed; one past r.Seen is
+	// waiting since now at the latest. The lease stays as Claim and Renew
 	// left it, unless r.Owner is "": that lets the run go. Save returns the
 	// record as it is kept, its inbox as it is now; ErrLost if r.Epoch is
 	// not the run's.
 	Save(ctx context.Context, r Record) (Record, error)
 	// Renew extends the lease of a run to ttl from now; ErrLost if epoch is
-	// not the run's, or the run has no owner.
+	// not the run's, the run has no owner, or it held a slot and its lease
+	// has ended: the slot may be another's.
 	Renew(ctx context.Context, saga, id string, epoch uint64, ttl time.Duration) error
 	// Signal adds s to a run's inbox, with the next Seq, which makes an
 	// Active run due, and raises the run's SagaVersion to s.Version and its
-	// UpdatedAt. ErrNoRun
-	// if there is none, ErrEnded if it is Done, ErrInboxFull if it holds
-	// MaxInbox.
+	// UpdatedAt. A Since to come, or of zero, is now. ErrNoRun if there is
+	// none, ErrEnded if it is Done, ErrInboxFull if it holds MaxInbox.
 	Signal(ctx context.Context, saga, id string, s Signal) error
-	// Resume makes a Stuck run Active, due at once, its attempts counted
-	// from none, its RetryAt cleared and its UpdatedAt raised. ErrNoRun if
-	// there is none; a run that is not Stuck is left as it is.
+	// Resume makes a Stuck run Active, due at once and since now, its
+	// attempts counted from none, its RetryAt cleared and its UpdatedAt
+	// raised. ErrNoRun if there is none; a run that is not Stuck is left as
+	// it is.
 	Resume(ctx context.Context, saga, id string) error
 	// Get returns a run, and whether there is one.
 	Get(ctx context.Context, saga, id string) (Record, bool, error)

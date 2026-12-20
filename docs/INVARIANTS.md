@@ -14,11 +14,12 @@ section's **Guards** item differs from the tests marked for it.
 IDs are stable: an invariant that goes keeps its number retired, and a new
 one takes the next.
 
-The breaks were made on 2026-12-09, each put back by `scripts/bugs.sh`,
-which runs `go test -race` over the package with it. A break marked for
-the fuzzer is found by FuzzEngines too: `scripts/bugs.sh fuzz` replays the
-corpus in `testdata` and the seeds, and then fuzzes from them, each bug
-alone. Each of those was found by the seeds, in 3 to 4 s, build included.
+The breaks were made on 2026-12-09, and those of limits and priorities on
+2026-12-19, each put back by `scripts/bugs.sh`, which runs `go test -race`
+over the package with it. A break marked for the fuzzer is found by
+FuzzEngines too: `scripts/bugs.sh fuzz` replays the corpus in `testdata` and
+the seeds, and then fuzzes from them, each bug alone. On 2026-12-19 each of
+those was found in 6 to 33 s, build included.
 
 - [I01](#i01-a-runs-state-is-written-only-under-its-epoch): A run's state is written only under its epoch
 - [I02](#i02-the-attempts-of-a-run-do-not-overlap): The attempts of a run do not overlap
@@ -32,6 +33,9 @@ alone. Each of those was found by the seeds, in 3 to 4 s, build included.
 - [I10](#i10-a-backoff-doubles-up-to-its-hi): A Backoff doubles up to its hi
 - [I11](#i11-the-inspect-map-names-each-run-at-work): The inspect map names each run at work
 - [I12](#i12-an-effect-fails-for-good-only-by-a-permanent-error-or-its-attempts): An effect fails for good only by a Permanent error, or its Attempts
+- [I13](#i13-the-first-run-in-line-is-claimed-first): The first run in line is claimed first
+- [I14](#i14-no-more-runs-are-in-the-effects-under-a-limit-than-it-has-slots): No more runs are in the effects under a limit than it has slots
+- [I15](#i15-slots-are-given-a-spacing-apart): Slots are given a Spacing apart
 
 ## I01 A run's state is written only under its epoch
 
@@ -96,7 +100,7 @@ effect runs at once, whatever the visit before was waiting for.
 - **Builds on:** proc's I42 (a message's context carries its metadata)
 - **Guards:** FuzzEngines, TestAKeyTellsVisitsApart,
   TestANewerSignalDuringWork, TestAnEffectThatFailsIsRunAgain,
-  TestASignalLeavesABackoff, TestATimersStateIsSavedFirst,
+  TestASignalLeavesABackoff, TestAStateIsSavedBeforeItsEffect,
   TestDataThatDoesNotEncode, TestTheEffectRunsFirst
 - **FuzzEngines:** AtLeastOnce, Keys, Rollback
 - **Broken on purpose:** `keyPerAttempt`, the key counting attempts:
@@ -126,12 +130,16 @@ logged.
 
 ## I05 A run that is due is claimed
 
-A run is due when it is `Active`, its lease is free, and its `Wake` has
-come or it holds a signal past its `Seen`. An engine asks the store for
-due runs at each tick, at the wake of a run it let go, by its own clock,
-when nudged by `Begin`, `Signal`, `Notify` or `Resume` through it, and as
-soon as a run's work ends while it is full; never sooner. So once nothing
-is due, every run is `Done`, `Stuck`, or waits for a signal or its timer.
+A run is due when it is `Active`, its lease is free, and its `Wake` has come
+or it holds a signal past its `Seen`; one that waits for a slot of a limit is
+claimed when the limit has one for it
+([I14](#i14-no-more-runs-are-in-the-effects-under-a-limit-than-it-has-slots)).
+An engine asks the store for runs at each tick; at the wake of a run it let
+go, and when a limit's `Spacing` has gone by, by its own clock; when nudged by
+`Begin`, `Signal`, `Notify` or `Resume` through it, or by a run of its own
+that comes to a limited step or gives its slot back; and as soon as a run's
+work ends while it is full; never sooner. So once nothing is due, every run is
+`Done`, `Stuck`, or waits for a signal or its timer.
 
 - **Enforced by:** `Store.Claim` (`memory.Claim`, `unseen`; `postgres`'s
   and `sqlite`'s claim queries); `Engine.loop`; `Engine.release` nudges for
@@ -139,7 +147,8 @@ is due, every run is `Done`, `Stuck`, or waits for a signal or its timer.
   the tick
 - **Builds on:** proc's I21 (a monitor fires once, when it is due)
 - **Guards:** FuzzEngines, TestAClusterSharingAStore,
-  TestASignalAsTheRunIsLetGo, TestASignalDoesNotCutABackoffShort,
+  TestALimitThatChanged, TestASignalAsTheRunIsLetGo,
+  TestASignalDoesNotCutABackoffShort, TestATimerByAClockAhead,
   TestAnEngineClaimsWhenARunIsDue, TestAResumedRunIsClaimedAtOnce,
   TestDataThatDoesNotEncode, TestInternalTransitions, TestMemoryStore,
   TestSignals, TestTimers, TestVersions
@@ -148,11 +157,14 @@ is due, every run is `Done`, `Stuck`, or waits for a signal or its timer.
   due: TestAClusterSharingAStore, TestASignalAsTheRunIsLetGo,
   TestASignalDoesNotCutABackoffShort, TestDataThatDoesNotEncode,
   TestInternalTransitions, TestMemoryStore, TestSignals, TestTimers,
-  TestVersions; FuzzEngines (Settled). `wakeClaimsAtOnce`, a wake claimed
-  at once as well as at its time; `fullWaitsForTick`, a full engine
-  waiting for its tick when a run's work ends; `zeroWakeAsked`, a run let
-  go with no wake asked for at once: each failed
-  TestAnEngineClaimsWhenARunIsDue.
+  TestVersions; FuzzEngines (Settled). `asleepWithNoLimit`, a run whose
+  step came out from under a limit not due once its engine died:
+  TestALimitThatChanged. `earlyAskedAgain`, a run due by the store's clock
+  alone asked for over and over: TestATimerByAClockAhead.
+  `wakeClaimsAtOnce`, a wake claimed at once as well as at its time;
+  `fullWaitsForTick`, a full engine waiting for its tick when a run's work
+  ends; `zeroWakeAsked`, a run let go with no wake asked for at once: each
+  failed TestAnEngineClaimsWhenARunIsDue.
 
 ## I06 A timer fires at most once a visit
 
@@ -174,13 +186,26 @@ An engine claims only runs whose `SagaVersion` is at most its saga's
 `Version`, and lets go at once a run a newer program signalled while it
 worked on it.
 
+So it is, too, with every run of a saga that came under a limit, from the
+first claim by a program that has it there
+([I14](#i14-no-more-runs-are-in-the-effects-under-a-limit-than-it-has-slots)),
+and for good: an engine whose program begins such runs warns of it, once. The
+version after that, with the same limits, takes nothing more.
+
 - **Enforced by:** `Store.Claim`'s version filter; `Definition.work`
   checks `SagaVersion` on each pass
 - **Builds on:** nothing of proc
-- **Guards:** TestANewerSignalDuringWork, TestMemoryStore
+- **Guards:** TestALimitHoldsThroughADeploy, TestALimitTakenBack,
+  TestANewerSignalDuringWork, TestANewerVersionWithTheSameLimits,
+  TestMemoryStore
 - **Broken on purpose:** `olderClaims`, `Claim` taking a run one version
   newer: TestMemoryStore. `olderWorks`, the engine working on a run a
   newer version signalled: TestANewerSignalDuringWork.
+  `olderKeepsItsRuns` and `olderBegins`, the runs of a saga under a limit
+  left to a lower version: TestALimitHoldsThroughADeploy, TestMemoryStore.
+  `olderNotTold`, no warning of it: TestALimitTakenBack. `sameLimitsTaken`,
+  the runs of a saga taken by each new version, and `otherLimitsKept`, by none
+  that is one higher: TestANewerVersionWithTheSameLimits, TestMemoryStore.
 
 ## I08 A Sequence undoes what it did, up to its pivot
 
@@ -201,25 +226,30 @@ own: no event `NewEvent` makes is one of them.
 ## I09 Start takes a whole machine only, and an engine its own sagas
 
 `Start` refuses a definition whose machine has no `Initial` state, or two;
-whose `Initial` state has no way out; with a state no transition reaches;
-with two transitions from one state on one event, or one event of two
-payload types; with an effect or a timer for a state the machine lacks or
-that ends a run, or two for one state; with an `After`, `Otherwise` or
-`Accept` of an event no transition takes; and with a name, a state as
-printed, or an event's name that is not UTF-8 with no NUL, which no store
-need keep. `Begin` refuses such an id. So every record an engine writes is
-one each store keeps. A definition's `Begin`, `Signal`, `Notify`,
-`Resume`, `Get` and `Wait` refuse an engine not started with it, so no run
-is written that no engine claims.
+whose `Initial` state has no way out; with a state no transition reaches; with
+two transitions from one state on one event, or one event of two payload
+types; with an effect or a timer for a state the machine lacks or that ends a
+run, or two for one state; with an `After`, `Otherwise` or `Accept` of an
+event no transition takes; with an effect under two limits; with a `Limit` that has no name or
+no slots, or
+that differs from another of its name in any of the engine's sagas; with a
+priority that is none; and with a name, a state as printed, or an event's name
+that is not UTF-8 with no NUL, which no store need keep. `Begin` refuses such
+an id. So every record an engine writes is one each store keeps. A
+definition's `Begin`, `Signal`, `Notify`, `Resume`, `Get` and `Wait` refuse an
+engine not started with it, so no run is written that no engine claims.
 
 - **Enforced by:** `newMachine`, `Define`, `Definition.known`,
-  `Definition.taken`, `isText`, `Definition.started`
+  `Definition.taken`, `isText`, `Limit.valid`, `Priority.valid`, `Start`,
+  `Definition.started`
 - **Builds on:** nothing of proc
-- **Guards:** TestStartRefuses, TestAnEngineRunsOnlyItsSagas
+- **Guards:** TestStartRefuses, TestStartRefusesALimit,
+  TestAnEngineRunsOnlyItsSagas
 - **Broken on purpose:** `unreachableTaken`, a state no transition
   reaches taken: TestStartRefuses. `stateNotText`, a state that prints
   with invalid UTF-8 taken, and `eventNotText`, an event named with a NUL
-  taken: TestStartRefuses. `notStartedBegins`, `Begin`
+  taken: TestStartRefuses. `twoLimitsOfOneName`, two limits of one name
+  that differ taken: TestStartRefusesALimit. `notStartedBegins`, `Begin`
   on an engine not started with the saga: TestAnEngineRunsOnlyItsSagas.
 
 ## I10 A Backoff doubles up to its hi
@@ -262,3 +292,89 @@ again would fire twice again. `Permanent(nil)` is nil, and an error whose
 - **Broken on purpose:** `firedRetried`, `ErrFired` not `Permanent`:
   TestFire. `permanentNil`, `Permanent(nil)` an error, and `errorUnsafe`,
   the message read outside `safely`: TestErrorsThatAreNot.
+
+## I13 The first run in line is claimed first
+
+Of the runs an engine may take, it takes the highest priority first, however
+long a lower one has waited, and within a priority the one that became ready
+first: by its `Begin`, its timer, a signal or a `Resume`. A run keeps that
+place from state to state, between the attempts of its effect, while it
+waits for a slot, and when its owner stops or dies, until it waits for a
+signal or its timer again. So a run begun later does not go before one that
+was interrupted, or failed.
+
+- **Enforced by:** `Store.Claim`'s order (`memory.Claim`; `postgres`'s and
+  `sqlite`'s `found`, read by the `_due` and `$slots` indexes);
+  `Record.Since`, which `Definition.enter` and `Definition.run` leave as it
+  is, and `Definition.work` clears only as the run waits; `Store.Save`, which
+  leaves `Priority` as it was begun with
+- **Builds on:** nothing of proc
+- **Guards:** FuzzEngines, TestARunKeepsItsPlace, TestMemoryStore,
+  TestPriority, TestThousandsWaitForASlot
+- **FuzzEngines:** Order, Place
+- **Broken on purpose:** `priorityIgnored`, a claim by place alone:
+  TestMemoryStore, TestPriority, TestThousandsWaitForASlot; FuzzEngines
+  (Order). `placeLostByEntering`, a new place at each state, and
+  `placeLostByFailing`, one after each failure: TestARunKeepsItsPlace;
+  FuzzEngines (Place).
+
+## I14 No more runs are in the effects under a limit than it has slots
+
+Of all the engines that share a store, whatever sagas they run, no more than
+`Limit.Slots` runs are in the effects under a limit at once. As with one
+owner for a run ([I02](#i02-the-attempts-of-a-run-do-not-overlap)), that is
+so while the engines' clocks and the store's agree to within a quarter of a
+lease. A slot is held for the effect only: not between its attempts, nor to
+take a signal or the timer. The slot of an engine that died is free when its
+lease ends, and a late renewal does not take it back. A free slot goes to
+the first run in line for it
+([I13](#i13-the-first-run-in-line-is-claimed-first)), of whatever saga; one
+that waits has no process, no lease and no place of `Concurrency`. A program
+of a lower version, which may know of no limit, is kept from the saga's runs
+from the first claim by one that does, and a run it is at work on then
+counts: under the limit it has a slot of, or else under the new one.
+
+- **Enforced by:** `Store.Claim`, which counts the leases on runs that name
+  the limit, one claim at a time (`memory.mu`; `postgres`'s `lock`;
+  `sqlite`'s write lock), and takes sagas from lower versions (`raise`);
+  `Store.Renew`, which refuses a slot whose lease has ended;
+  `Definition.work`, which runs such an effect only with `Record.Limit` as
+  its claim left it, and lets the run go to wait for a slot;
+  `Definition.run`, which clears it after each attempt
+- **Builds on:** nothing of proc
+- **Guards:** FuzzEngines, TestALimitHoldsThroughADeploy,
+  TestALimitIsSharedByEngines, TestASlotIsForTheEffect,
+  TestASlotIsFreedByItsLease, TestMemoryStore, TestThousandsWaitForASlot
+- **FuzzEngines:** Limit
+- **Broken on purpose:** `slotsNotCounted`, a slot given though none is free:
+  TestALimitIsSharedByEngines, TestASlotIsForTheEffect,
+  TestThousandsWaitForASlot; FuzzEngines (Limit). `effectWithNoSlot`, an
+  effect run with none: TestASlotIsForTheEffect, TestThousandsWaitForASlot;
+  FuzzEngines (Limit). `slotPastLease`, a dead engine's slot never free:
+  TestASlotIsFreedByItsLease, TestMemoryStore, TestThousandsWaitForASlot;
+  FuzzEngines (Order). `slotRenewedLate`, a slot renewed after its lease:
+  TestMemoryStore. `slotHeldInBackoff`, a slot kept between attempts, and
+  `signalNeedsSlot`, a signal that waits for one: TestASlotIsForTheEffect.
+  `slotNotAskedFor`, a slot given on at the tick only:
+  TestASlotIsForTheEffect, TestWhatALimitCosts. `olderKeepsItsRuns`,
+  `olderBegins` and `olderNotCounted`, the runs a lower version has, begins,
+  or is at work on left out: TestALimitHoldsThroughADeploy, TestMemoryStore.
+  `olderSlotMoved`, the slot it has counted under its step's new limit:
+  TestMemoryStore.
+
+## I15 Slots are given a Spacing apart
+
+From one slot of a limit given to the next there is at least its `Spacing`,
+by the store's clock, whichever engines they go to. An engine that finds a
+slot kept back by it asks again when it has gone by, not at its tick.
+
+- **Enforced by:** `Store.Claim`, which keeps when a slot was last given
+  beside the runs (`memory.given`; the `$limits` tables), gives one at a time
+  of a limit with a `Spacing`, and says when the next may be given
+  (`Claimed.Again`); `Engine.loop`
+- **Builds on:** nothing of proc
+- **Guards:** FuzzEngines, TestMemoryStore, TestSpacing
+- **FuzzEngines:** Spacing
+- **Broken on purpose:** `spacingIgnored`, slots given whenever one is free:
+  TestMemoryStore, TestSpacing; FuzzEngines (Spacing). `againIgnored`, an
+  engine that asks at its tick only: TestSpacing.

@@ -3,6 +3,7 @@ package saga
 import (
 	"cmp"
 	"context"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -11,13 +12,39 @@ import (
 // Memory returns a Store that keeps the runs in memory: for tests, and for
 // sagas that need not outlast their program. Engines on several nodes of one
 // program may share it.
-func Memory() Store { return &memory{runs: map[runKey]*Record{}} }
+func Memory() Store {
+	return &memory{runs: map[runKey]*Record{}, given: map[string]time.Time{}, taken: map[string]taken{}}
+}
 
 type runKey struct{ saga, id string }
 
 type memory struct {
 	mu   sync.Mutex
 	runs map[runKey]*Record
+	// given is when a slot of each limit was last given.
+	given map[string]time.Time
+	// taken are the sagas that came under a limit.
+	taken map[string]taken
+}
+
+// taken is a saga that came under a limit: the least version of its runs
+// since, the last that claimed, and the limits of its states there, the same
+// at each version from the least on.
+type taken struct {
+	floor, version uint64
+	states         map[string]string
+}
+
+// due reports whether the run has something to do that needs no slot.
+func (r *Record) due(now time.Time) bool {
+	return !r.Wake.IsZero() && !r.Wake.After(now) || r.unseen()
+}
+
+// readyBy has the run's place be t at the latest, if t is set.
+func (r *Record) readyBy(t time.Time) {
+	if !t.IsZero() {
+		r.Since = soonest(r.Since, t)
+	}
 }
 
 // clone copies r with slices of its own: what a store hands out is not what
@@ -41,35 +68,87 @@ func (m *memory) Create(_ context.Context, r Record) (Record, bool, error) {
 	kept := clone(&r)
 	kept.Inbox, kept.Seen, kept.Epoch, kept.Owner, kept.LeaseUntil = nil, 0, 0, "", time.Time{}
 	kept.Revision, kept.CreatedAt, kept.UpdatedAt = 1, now, now
+	kept.SagaVersion = max(kept.SagaVersion, m.taken[r.Saga].floor)
+	kept.readyBy(kept.Wake)
 	m.runs[k] = &kept
 	return clone(&kept), true, nil
 }
 
-func (m *memory) Claim(_ context.Context, owner string, sagas map[string]uint64, ttl time.Duration, n int) ([]Record, error) {
+func (m *memory) Claim(_ context.Context, c ClaimSpec) (Claimed, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now()
-	var due []*Record
+	for saga, states := range c.Limited {
+		m.raise(saga, c.Sagas[saga], states, now)
+	}
+	limits := map[string]Limit{}
+	for _, l := range c.Limits {
+		limits[l.Name] = l
+	}
+	held := map[string]int{}
+	var ready []*Record
 	for _, r := range m.runs {
-		free := !r.LeaseUntil.After(now) // a run with no owner has no lease
-		woken := !r.Wake.IsZero() && !r.Wake.After(now) || r.unseen()
-		version, runs := sagas[r.Saga]
-		if r.Status == Active && free && woken && runs && r.SagaVersion <= version {
-			due = append(due, r)
+		if r.LeaseUntil.After(now) { // a run with no owner has no lease
+			held[r.Limit]++
+			continue
+		}
+		version, runs := c.Sagas[r.Saga]
+		if r.Status == Active && runs && r.SagaVersion <= version && (r.due(now) || r.Limit != "" && !r.RetryAt.After(now)) {
+			ready = append(ready, r)
 		}
 	}
-	slices.SortFunc(due, func(a, b *Record) int {
-		return cmp.Or(a.Wake.Compare(b.Wake), cmp.Compare(a.Saga, b.Saga), cmp.Compare(a.ID, b.ID))
+	slices.SortFunc(ready, func(a, b *Record) int {
+		return cmp.Or(cmp.Compare(b.Priority, a.Priority), a.Since.Compare(b.Since), cmp.Compare(a.Saga, b.Saga), cmp.Compare(a.ID, b.ID))
 	})
-	due = due[:min(len(due), max(n, 0))]
-	out := make([]Record, len(due))
-	for i, r := range due {
-		r.Owner, r.LeaseUntil = owner, now.Add(ttl)
+	var out Claimed
+	for _, r := range ready {
+		if len(out.Runs) >= c.N {
+			break
+		}
+		if l, known := limits[r.Limit]; known && !r.due(now) {
+			wait := m.given[l.Name].Add(l.Spacing).Sub(now)
+			switch {
+			case held[l.Name] >= l.Slots:
+				continue
+			case wait > 0:
+				out.Again = min(cmp.Or(out.Again, wait), wait)
+				continue
+			}
+			held[l.Name]++
+			m.given[l.Name] = now
+		} else if r.Limit != "" {
+			r.Limit, r.Wake = "", now
+		}
+		r.Owner, r.LeaseUntil = c.Owner, now.Add(c.Lease)
 		r.Epoch++
 		r.Revision++
-		out[i] = clone(r)
+		out.Runs = append(out.Runs, clone(r))
 	}
 	return out, nil
+}
+
+// raise takes a saga that is under limits at version, by state, from the
+// programs of lower versions, unless they keep the same limits.
+func (m *memory) raise(saga string, version uint64, states map[string]string, now time.Time) {
+	at, ok := m.taken[saga]
+	if ok && version <= at.version {
+		return
+	}
+	if ok && version == at.version+1 && maps.Equal(states, at.states) {
+		at.version = version
+		m.taken[saga] = at
+		return
+	}
+	m.taken[saga] = taken{version, version, maps.Clone(states)}
+	for k, r := range m.runs {
+		if k.saga != saga || r.Status == Done {
+			continue
+		}
+		r.SagaVersion = max(r.SagaVersion, version)
+		if r.LeaseUntil.After(now) {
+			r.Limit = cmp.Or(r.Limit, states[r.State])
+		}
+	}
 }
 
 func (m *memory) Save(_ context.Context, r Record) (Record, error) {
@@ -82,12 +161,17 @@ func (m *memory) Save(_ context.Context, r Record) (Record, error) {
 	now := time.Now()
 	inbox := slices.DeleteFunc(have.Inbox, func(s Signal) bool { return slices.Contains(r.Consumed, s.Seq) })
 	created, version, owner, until := have.CreatedAt, have.Revision, have.Owner, have.LeaseUntil
+	r.Priority = have.Priority
 	r.SagaVersion = max(r.SagaVersion, have.SagaVersion)
 	*have = clone(&r)
 	have.Inbox, have.CreatedAt, have.Revision, have.UpdatedAt = inbox, created, version+1, now
 	have.Owner, have.LeaseUntil = owner, until
 	if r.Owner == "" {
 		have.Owner, have.LeaseUntil = "", time.Time{}
+	}
+	have.readyBy(have.Wake)
+	if have.unseen() {
+		have.readyBy(now)
 	}
 	return clone(have), nil
 }
@@ -96,10 +180,11 @@ func (m *memory) Renew(_ context.Context, saga, id string, epoch uint64, ttl tim
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	have, ok := m.runs[runKey{saga, id}]
-	if !ok || have.Epoch != epoch || have.Owner == "" {
+	now := time.Now()
+	if !ok || have.Epoch != epoch || have.Owner == "" || have.Limit != "" && !have.LeaseUntil.After(now) {
 		return ErrLost
 	}
-	have.LeaseUntil = time.Now().Add(ttl)
+	have.LeaseUntil = now.Add(ttl)
 	return nil
 }
 
@@ -122,6 +207,7 @@ func (m *memory) Signal(_ context.Context, saga, id string, s Signal) error {
 	}
 	s.Payload = slices.Clone(s.Payload)
 	have.Inbox = append(have.Inbox, s)
+	have.readyBy(now)
 	have.SagaVersion = max(have.SagaVersion, s.Version)
 	have.Revision++
 	have.UpdatedAt = now
@@ -137,7 +223,7 @@ func (m *memory) Resume(_ context.Context, saga, id string) error {
 	}
 	if have.Status == Stuck {
 		now := time.Now()
-		have.Status, have.Attempts, have.Wake, have.RetryAt = Active, 0, now, time.Time{}
+		have.Status, have.Attempts, have.Wake, have.Since, have.RetryAt = Active, 0, now, now, time.Time{}
 		have.Revision++
 		have.UpdatedAt = now
 	}

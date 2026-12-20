@@ -27,11 +27,19 @@ default.
 
 ## The tables
 
-`NewStore(db, "braid_sagas")` keeps the runs in `braid_sagas`, a row per
-run, with the signals waiting on the row as a JSON array. A generated column
-says when a run is due, at once if it holds a signal its owner has not seen,
-and a partial index on it serves `Claim`. The name is lower case letters,
-digits and `_`.
+`NewStore(db, "braid_sagas")` keeps the runs in `braid_sagas`, a row per run,
+with the signals waiting on the row as a JSON array. Generated columns say
+when a run is due, at once if it holds a signal its owner has not seen, and
+its place among those that are, and partial indexes on them serve `Claim`: for
+the runs that are due, for those with a signal to see, for those that wait for
+a slot of a limit, and for those that hold one. The name is lower case
+letters, digits and `_`.
+
+Beside it, `braid_sagas$limits` keeps the name of each
+[limit](../README.md#limits), and when a slot of it was last given; and
+`braid_sagas$sagas`, the sagas that came under a limit, and at which version.
+A trigger, `braid_sagas$raise`, gives a run that an older program begins that
+version, so that the older program leaves it alone.
 
 `Migrate` makes the table, or takes it on from where an earlier version of
 this module left it: `braid_sagas_schema` keeps how many of its steps were
@@ -39,15 +47,34 @@ taken. It runs in one transaction, so programs that start at once take
 turns, and it leaves tables that are current, or a later version's, as they
 are. `Schema` returns the same SQL, for an application that applies it with
 its own migrations; a release that changes the tables says in its notes what
-to apply.
+to apply. The trigger has a semicolon in its body, before `END`: a tool that
+cuts a file into statements must know of it.
+
+## Going back
+
+A saga that has come under a limit is left to programs of that version, or a
+higher one ([Two versions of a
+program](../README.md#two-versions-of-a-program)). To give the saga `order`
+back to programs of version 1, on saga v0.6.0 too, stop those that run it,
+and apply:
+
+```sql
+DELETE FROM "braid_sagas$sagas" WHERE saga = 'order';
+UPDATE "braid_sagas" SET saga_version = 1, limited = '',
+	wake = CASE WHEN under <> '' THEN unixepoch() * 1000000 ELSE wake END -- it waits for a slot no more
+WHERE saga = 'order' AND saga_version > 1 AND status <> 1; -- 1 is Done
+```
+
+A run that is in a state version 1 lacks is then `Stuck`.
 
 ## Locks
 
-SQLite has one writer at a time, for the whole file. Every change to a run
-is a transaction that takes the write lock as it begins (`BEGIN IMMEDIATE`),
-so it reads and writes the run as no one else can change it: engines that
-claim at once never take one run twice, a `Save` is fenced by the epoch, and
-a signal that comes while the owner works is kept.
+SQLite has one writer at a time, for the whole file. Every change to a run is
+a transaction that takes the write lock as it begins (`BEGIN IMMEDIATE`), so
+it reads and writes the run as no one else can change it: engines that claim
+at once never take one run twice, nor give the last slot of a limit twice, a
+`Save` is fenced by the epoch, and a signal that comes while the owner works
+is kept.
 
 What the store promises:
 
@@ -128,7 +155,12 @@ the leases in the file have ended while the engine still counts on them: it
 may claim a run it is at work on again, so for up to a quarter of a lease
 the run's effect may run twice at once. Both have the same `Run.Key`, the
 second a higher fence, and the first cannot save. A program that must not
-do a thing twice checks the key, as everywhere in saga.
+do a thing twice checks the key, as everywhere in saga. If the effect is
+under a limit, another run may have its slot for as long.
+
+A clock set back by more than a limit's `Spacing` makes the last slot given
+one of the future: it is no bar, and the next may come sooner than the
+`Spacing` after it.
 
 ## What is kept
 
@@ -136,9 +168,9 @@ do a thing twice checks the key, as everywhere in saga.
 - Versions, epochs and counts as SQLite's 64-bit signed `INTEGER`: a
   `Definition.Version` past `math.MaxInt64` is refused by `Create`, `Claim`,
   `Save` and `Signal`.
-- An effect's `Error`, an `Otherwise`'s `Cause`, IDs and states whatever
-  their bytes. The names of events, and of the sagas `Claim` is asked for,
-  pass through JSON and must be UTF-8, as `Start` has them be.
+- An effect's `Error`, an `Otherwise`'s `Cause`, IDs and states whatever their
+  bytes. The names of events, and of the sagas, limits and states `Claim` is
+  asked for, pass through JSON and must be UTF-8, as `Start` has them be.
 - A payload or data with no bytes as nil.
 
 IDs and saga names are ordered by their bytes, as Go orders strings.

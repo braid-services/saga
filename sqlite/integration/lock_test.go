@@ -27,12 +27,16 @@ func prepare(t testing.TB, s *sqlite.Store) {
 	t.Helper()
 	ctx := t.Context()
 	begin(t, s, "owned")
-	if got, err := s.Claim(ctx, "e", map[string]uint64{"a": 0}, time.Hour, 1); err != nil || len(got) != 1 {
+	if got, err := claim(ctx, s, "e", map[string]uint64{"a": 0}, time.Hour, 1); err != nil || len(got) != 1 {
 		t.Fatal(got, err)
 	}
 	begin(t, s, "due")
 	for id, status := range map[string]saga.Status{"stuck": saga.Stuck, "done": saga.Done} {
 		_, _, err := s.Create(ctx, saga.Record{Saga: "a", ID: id, Status: status})
+		must(t, err)
+	}
+	for _, id := range []string{"1", "2"} {
+		_, _, err := s.Create(ctx, saga.Record{Saga: "l", ID: id, State: "s", Limit: "one", Since: due})
 		must(t, err)
 	}
 }
@@ -55,8 +59,23 @@ var writes = []op{
 		return err
 	}, nil},
 	{"claim", func(ctx context.Context, s *sqlite.Store) error {
-		got, err := s.Claim(ctx, "e", map[string]uint64{"a": 0}, time.Hour, 10)
+		got, err := claim(ctx, s, "e", map[string]uint64{"a": 0}, time.Hour, 10)
 		if err == nil && (len(got) != 1 || got[0].ID != "due" || got[0].Epoch != 1) {
+			return fmt.Errorf("claimed %+v", got)
+		}
+		return err
+	}, nil},
+	{"create, for a slot", func(ctx context.Context, s *sqlite.Store) error {
+		r, created, err := s.Create(ctx, saga.Record{Saga: "a", ID: "for a slot", Limit: "new"})
+		if err == nil && (!created || r.Limit != "new") {
+			return fmt.Errorf("created %v, %+v", created, r)
+		}
+		return err
+	}, nil},
+	{"claim, for a slot", func(ctx context.Context, s *sqlite.Store) error {
+		got, err := s.Claim(ctx, saga.ClaimSpec{Owner: "e", Lease: time.Hour, N: 10, Sagas: map[string]uint64{"l": 1},
+			Limits: []saga.Limit{{Name: "one", Slots: 2, Spacing: time.Hour}}, Limited: map[string]map[string]string{"l": {"s": "one"}}})
+		if err == nil && (len(got.Runs) != 1 || got.Runs[0].ID != "1" || got.Runs[0].Limit != "one" || got.Again != time.Hour) {
 			return fmt.Errorf("claimed %+v", got)
 		}
 		return err
@@ -116,13 +135,16 @@ var reads = []op{
 	}, nil},
 }
 
-// table is every row of the store's table, to tell whether one was written.
+// table is every row of the store's tables, to tell whether one was written.
 func table(t testing.TB, db *sql.DB) string {
 	t.Helper()
-	var all sql.NullString
-	must(t, db.QueryRowContext(t.Context(), `SELECT group_concat(id || ' ' || state || ' ' || status || ' ' || owner || ' ' ||
-		COALESCE(lease_until, 0) || ' ' || inbox || ' ' || revision, '; ') FROM (SELECT * FROM sagas ORDER BY id)`).Scan(&all))
-	return all.String
+	var runs, limits, sagas sql.NullString
+	must(t, db.QueryRowContext(t.Context(), `SELECT
+	(SELECT group_concat(id || ' ' || state || ' ' || status || ' ' || owner || ' ' || COALESCE(lease_until, 0) || ' ' ||
+		inbox || ' ' || revision || ' ' || saga_version || ' ' || limited, '; ') FROM (SELECT * FROM sagas ORDER BY saga, id)),
+	(SELECT group_concat(name || ' ' || COALESCE(given, 0)) FROM (SELECT * FROM sagas$limits ORDER BY name)),
+	(SELECT group_concat(saga || ' ' || version) FROM (SELECT * FROM sagas$sagas ORDER BY saga))`).Scan(&runs, &limits, &sagas))
+	return runs.String + "\nlimits " + limits.String + "\nsagas " + sagas.String
 }
 
 // hold runs stmts on a connection of its own to the file at path, which is
@@ -367,7 +389,7 @@ func TestALeaseIsCountedFromTheCall(t *testing.T) {
 	prepare(t, s)
 	before, start := table(t, db), time.Now()
 	let := hold(t, modernc, path, `BEGIN IMMEDIATE`)
-	_, err := s.Claim(t.Context(), "e", map[string]uint64{"a": 0}, 200*time.Millisecond, 1)
+	_, err := claim(t.Context(), s, "e", map[string]uint64{"a": 0}, 200*time.Millisecond, 1)
 	if took := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || took < 100*time.Millisecond || took > 2*time.Second {
 		t.Fatalf("claim under a lock: %v, after %v", err, took)
 	}
@@ -376,7 +398,7 @@ func TestALeaseIsCountedFromTheCall(t *testing.T) {
 	}
 	time.AfterFunc(100*time.Millisecond, let)
 	asked := time.Now()
-	got, err := s.Claim(t.Context(), "e", map[string]uint64{"a": 0}, time.Minute, 1)
+	got, err := claim(t.Context(), s, "e", map[string]uint64{"a": 0}, time.Minute, 1)
 	answered := time.Now()
 	if err != nil || len(got) != 1 {
 		t.Fatal(got, err)
@@ -403,7 +425,7 @@ func TestAClaimWaitsForLocksOnly(t *testing.T) {
 	const ttl = 200 * time.Millisecond
 	claim := func(s *sqlite.Store) ([]saga.Record, time.Duration, error) {
 		start := time.Now()
-		got, err := s.Claim(t.Context(), "e", map[string]uint64{"a": 0}, ttl, 1)
+		got, err := claim(t.Context(), s, "e", map[string]uint64{"a": 0}, ttl, 1)
 		return got, time.Since(start), err
 	}
 	t.Run("a long COMMIT", func(t *testing.T) {
@@ -417,6 +439,37 @@ func TestAClaimWaitsForLocksOnly(t *testing.T) {
 		}})
 		if got, took, err := claim(s); err != nil || len(got) != 1 || took < ttl/2 {
 			t.Fatalf("%v, after %v: %v", got, took, err)
+		}
+	})
+	// The time it takes to take a saga under a limit from older programs is not
+	// the Spacing's, nor the lease's.
+	t.Run("the first with a limit", func(t *testing.T) {
+		db, f := openFaulty(t, modernc, file(t))
+		s := on(t, db)
+		for _, id := range []string{"1", "2"} {
+			_, _, err := s.Create(t.Context(), saga.Record{Saga: "a", ID: id, Limit: "one", Since: time.Now()})
+			must(t, err)
+		}
+		const slow = 300 * time.Millisecond
+		f.hooks.Store(&hooks{after: func(query string) {
+			if strings.Contains(query, "SET saga_version = max(saga_version, v.value)") {
+				time.Sleep(slow)
+			}
+		}})
+		spec := saga.ClaimSpec{Owner: "e", N: 2, Sagas: map[string]uint64{"a": 1},
+			Limits: []saga.Limit{{Name: "one", Slots: 2, Spacing: time.Minute}}, Limited: map[string]map[string]string{"a": {"s": "one"}}}
+		spec.Lease = slow
+		if got, err := s.Claim(t.Context(), spec); err != nil || len(got.Runs) != 0 || got.Again <= 0 || got.Again > time.Millisecond {
+			t.Fatalf("with its lease gone: %+v %v", got, err)
+		}
+		spec.Lease, spec.Sagas["a"], spec.Limited["a"]["t"] = time.Minute, 2, "one"
+		start := time.Now()
+		if got, err := s.Claim(t.Context(), spec); err != nil || len(got.Runs) != 1 {
+			t.Fatalf("%+v %v", got, err)
+		}
+		got, err := s.Claim(t.Context(), spec)
+		if ends := start.Add(slow + time.Minute); err != nil || len(got.Runs) != 0 || time.Now().Add(got.Again).Before(ends) {
+			t.Fatalf("%+v %v, want the next no sooner than %v", got, err, ends)
 		}
 	})
 	t.Run("a BEGIN made, and said to be cut short", func(t *testing.T) {

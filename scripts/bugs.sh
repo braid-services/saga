@@ -115,7 +115,7 @@ bug() {
   if grep -qE -- "$caught" "$tmp/$name.txt"; then
     echo "ok   $name ($((SECONDS - start)) s)"
     if [ "$mode" = fuzz ]; then
-      grep -m1 -oE "\"($promises): ([^\"\\\\]|\\\\.)*\"" "$tmp/$name.txt" | sed -E 's/^"/       /; s/"$//'
+      grep -m1 -oE "\"($promises): ([^\"\\\\]|\\\\.)*\"" "$tmp/$name.txt" | head -3 | sed -E 's/^"/       /; s/"$//'
     else
       sed -n 's/^--- FAIL: \([A-Za-z0-9_]*\).*/\1/p; /^panic: test timed out/,/^$/s/^[[:space:]]*\(Test[A-Za-z0-9_]*\) (.*/\1 (hangs)/p' "$tmp/$name.txt" | sort -u | paste -sd ' ' - | sed 's/^/       /'
     fi
@@ -173,10 +173,16 @@ bug earlyDropped SignalsOnce $engine 's/\t\tif err == nil \&\& !ok \{\n\t\t\tcon
 # A run let go with a signal it has not seen is not due.
 bug letGoUnseen Settled $memory 's/!r\.Wake\.After\(now\) \|\| r\.unseen\(\)/!r.Wake.After(now)/'
 
+# A run whose step is under a limit no more is not due once its engine died.
+bug asleepWithNoLimit - $engine 's/r\.Limit, r\.Wake, unsaved = "", now, true/r.Limit, unsaved = "", true/'
+
 # An engine told of a run's wake claims at once, as well as at the wake.
-bug wakeClaimsAtOnce - $engine 's/\t\t\tcase ok:\n\t\t\t\tif at\.AsTime\(\)\.Before\(next\) \{/\t\t\tcase ok:\n\t\t\t\tdue = true\n\t\t\t\tif at.AsTime().Before(next) {/'
+bug wakeClaimsAtOnce - $engine 's/(\t+)(if at := body\.AsTime\(\); at\.Before\(next\) \{)/$1due = true\n$1$2/'
 # A run let go with no wake has the engine ask the store at once.
-bug zeroWakeAsked - $engine 's/\tcase !r\.Wake\.IsZero\(\) \&\& time\.Until/\tcase time.Until/'
+bug zeroWakeAsked - $engine 's/\tcase !at\.IsZero\(\) \&\& time\.Until/\tcase time.Until/'
+# A run whose timer has come by the store's clock alone, its backoff over, has
+# the engine ask the store over and over until it has by the engine's.
+bug earlyAskedAgain - $engine 's/\(!early \|\| r\.RetryAt\.After\(now\)\)/(!early || true)/'
 # A full engine waits for its tick when a run's work ends.
 bug fullWaitsForTick - $engine 's/\t\t\t\t\tdue = true \/\/ a place came free\n//'
 
@@ -205,8 +211,10 @@ bug unreachableTaken - $machine 's/\t\tif !reached\[s\] \{/\t\tif false \&\& !re
 bug stateNotText - $define 's/\t\tif !isText\(n\) \{/\t\tif false \&\& !isText(n) {/'
 # Start takes an event whose name no store keeps as text.
 bug eventNotText - $machine 's/\t\tif !isText\(r\.event\.name\) \{/\t\tif false \&\& !isText(r.event.name) {/'
+# Start takes two limits of one name that differ.
+bug twoLimitsOfOneName - $engine 's/ok \&\& same != l \{/ok \&\& false \&\& same != l {/'
 # Begin writes a run of a saga its engine was not started with.
-bug notStartedBegins - $define 's/(Begin\(ctx context\.Context, e \*Engine, id string, data D\) \(bool, error\) \{\n)\tif err := d\.started\(e\); err != nil \{\n\t\treturn false, err\n\t\}\n/$1/'
+bug notStartedBegins - $define 's/(Begin\(ctx context\.Context, e \*Engine, id string, data D, opts \.\.\.BeginOption\) \(bool, error\) \{\n)\tif err := d\.started\(e\); err != nil \{\n\t\treturn false, err\n\t\}\n/$1/'
 
 # I10
 # A Backoff doubles past what a Duration holds.
@@ -214,6 +222,52 @@ bug backoffOverflow - $define 's/\t\tif d > s\.max\/2 \{[^\n]*\n\t\t\treturn s\.
 # I11
 # The engine's inspect map names no run at work.
 bug inspectNoRuns - $engine 's/\t\tout\["run "\+run\] = pid\.String\(\)\n/\t\t_, _ = pid, run\n/'
+
+# I13
+# A claim takes the runs in the order they were ready, whatever their
+# priority.
+bug priorityIgnored Order $memory 's/cmp\.Or\(cmp\.Compare\(b\.Priority, a\.Priority\), /cmp.Or(/'
+# A run goes behind the others at each state it enters.
+bug placeLostByEntering Place $define 's/\tr\.Wake, r\.RetryAt, r\.Deadline = now, /\tr.Since = now\n\tr.Wake, r.RetryAt, r.Deadline = now, /'
+# And as its effect fails.
+bug placeLostByFailing Place $engine 's/\t\tr\.RetryAt = now\.Add\(s\.wait\(r\.Attempts\)\)\n/\t\tr.RetryAt = now.Add(s.wait(r.Attempts))\n\t\tr.Since = r.RetryAt\n/'
+
+# I14
+# A claim gives a slot whether or not one is free.
+bug slotsNotCounted Limit $memory 's/\t\t\tcase held\[l\.Name\] >= l\.Slots:\n\t\t\t\tcontinue\n//'
+# The slot of an engine that died is never free.
+bug slotPastLease Order $memory 's/\t\t\theld\[r\.Limit\]\+\+\n\t\t\tcontinue\n\t\t\}\n/\t\t\theld[r.Limit]++\n\t\t\tcontinue\n\t\t}\n\t\tif r.Owner != "" {\n\t\t\theld[r.Limit]++\n\t\t}\n/'
+# A slot whose lease has ended is taken back by a late renewal.
+bug slotRenewedLate - $memory 's/ \|\| have\.Limit != "" \&\& !have\.LeaseUntil\.After\(now\) \{/ {/'
+# An effect under a limit runs with no slot.
+bug effectWithNoSlot Limit $engine 's/ready := pending \&\& r\.Limit == limit \&\& \(limit != "" \|\| /ready := pending \&\& (limit != "" \&\& r.Limit == limit || /; s/if r\.Limit != limit \{/if r.Limit != "" \&\& r.Limit != limit {/'
+# A run keeps its slot while it waits to try its effect again.
+bug slotHeldInBackoff - $engine 's/\tr\.Limit = "" \/\/ its slot was for this attempt\n//; s/ready := pending \&\& r\.Limit == limit \&\& \(limit != "" \|\| !r\.RetryAt\.After\(now\)\)/ready := pending \&\& r.Limit == limit \&\& !r.RetryAt.After(now)/; s/\t\tdefault: \/\/ it waits/\t\tcase r.Limit != "" \&\& r.RetryAt.After(now):\n\t\t\tselect {\n\t\t\tcase <-ctx.Done():\n\t\t\tcase <-time.After(time.Until(r.RetryAt)):\n\t\t\t}\n\t\tdefault: \/\/ it waits/'
+# A signal to a run that waits for a slot waits for one too.
+bug signalNeedsSlot - $memory 's/known \&\& !r\.due\(now\) \{/known {/'
+# The engine that frees a slot waits for its tick to give it on.
+bug slotNotAskedFor - $engine 's/\t\tif ask \{\n\t\t\te\.nudge\(\)\n\t\t\}/\t\t_ = ask/; s/\t\t\tif ask \&\& r\.Limit == "" \{\n\t\t\t\task = false\n\t\t\t\te\.nudge\(\)\n\t\t\t\}\n//'
+# A program that knows of no limit goes on with the runs of a saga that came
+# under one.
+bug olderKeepsItsRuns - $memory 's/\t\tr\.SagaVersion = max\(r\.SagaVersion, version\)\n//'
+# And with those it begins.
+bug olderBegins - $memory 's/\tkept\.SagaVersion = max\(kept\.SagaVersion, m\.taken\[r\.Saga\]\.floor\)\n//'
+# A newer version takes the saga, though its limits are the same; or does not,
+# though they are others.
+bug sameLimitsTaken - $memory 's/ok \&\& version == at\.version\+1 \&\& maps\.Equal\(states, at\.states\)/ok \&\& version == at.version \&\& maps.Equal(states, at.states)/'
+bug otherLimitsKept - $memory 's/version == at\.version\+1 \&\& maps\.Equal\(states, at\.states\)/version == at.version+1/; s/\t"maps"\n/\t"maps"\n/'
+# Nor does such a program learn that its runs are left to others.
+bug olderNotTold - $define 's/kept\.SagaVersion > d\.version/kept.SagaVersion < d.version/'
+# The slot that such a program's effect takes is not counted.
+bug olderNotCounted - $memory 's/\t\tif r\.LeaseUntil\.After\(now\) \{\n\t\t\tr\.Limit = cmp\.Or\(r\.Limit, states\[r\.State\]\)\n\t\t\}\n/\t\t_, _ = now, states\n/'
+# The slot it holds, of the limit its step was under before, is given again.
+bug olderSlotMoved - $memory 's/r\.Limit = cmp\.Or\(r\.Limit, states\[r\.State\]\)/r.Limit = cmp.Or(states[r.State], r.Limit)/'
+
+# I15
+# Slots are given with no regard to the limit's Spacing.
+bug spacingIgnored Spacing $memory 's/\t\t\tcase wait > 0:/\t\t\tcase false \&\& wait > 0:/'
+# The engine asks for a slot that Spacing keeps back at its tick only.
+bug againIgnored - $engine 's/\t\t\tif again > 0 \{/\t\t\tif false \&\& again > 0 {/'
 
 [ "$mode" != list ] || exit 0
 bugs=${BUGS:-}
