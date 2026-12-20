@@ -197,6 +197,34 @@ func TestARunKeepsItsPlace(t *testing.T) {
 	}
 }
 
+// A run that waits for a signal has no place: it takes one when signalled,
+// behind those that were ready before.
+// Guards I13.
+func TestAWaitGivesUpAPlace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var m meter
+		one := saga.Limit{Name: "one", Slots: 1}
+		holder := saga.Define[text]("holder", oneStep()...).Do(first, m.effect(time.Minute), saga.Under(one))
+		d := saga.Define[text]("s", twoSteps()...).AcceptSignal(evNext).Do(second, m.effect(time.Second), saga.Under(one))
+		e := engine(t, proctest.New(t, "a").Node("a"), saga.Memory(), d, holder)
+		for _, id := range []string{"signalled last", "signalled first"} {
+			begin(t, d, e, id)
+			time.Sleep(time.Second)
+		}
+		begin(t, holder, e, "h")
+		for _, id := range []string{"signalled first", "signalled last"} {
+			time.Sleep(time.Second)
+			if err := d.Notify(t.Context(), e, id, evNext); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wait(t, d, e, "signalled last")
+		if began, _ := m.seen(); !slices.Equal(began, []string{"h first", "signalled first second", "signalled last second"}) {
+			t.Fatalf("%q", began)
+		}
+	})
+}
+
 // Runs of two sagas are under one limit, on three nodes: no more than its
 // slots are in their effects at once, and no fewer while there are runs.
 // Guards I14.
@@ -421,6 +449,118 @@ func TestATimerByAClockAhead(t *testing.T) {
 		at(200*time.Millisecond, saga.Done)
 		close(release)
 		wait(t, holder, e, "1")
+	})
+}
+
+// rarely starts an engine on n that asks the store of its own accord once a
+// minute.
+func rarely(t *testing.T, n *proc.Node, store saga.Store, sagas ...saga.Saga) *saga.Engine {
+	t.Helper()
+	e, err := saga.Start(n, saga.Config{Store: store, Poll: time.Minute}, sagas...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+// meddler is a store that calls meddle, once, before the next save that lets
+// a run of the saga go.
+type meddler struct {
+	saga.Store
+	saga   string
+	meddle atomic.Pointer[func()]
+}
+
+func (m *meddler) Save(ctx context.Context, r saga.Record) (saga.Record, error) {
+	if r.Saga == m.saga && r.Owner == "" {
+		if f := m.meddle.Swap(nil); f != nil {
+			(*f)()
+		}
+	}
+	return m.Store.Save(ctx, r)
+}
+
+// A run under a limit does not wait for the engine's next Poll: not for its
+// next attempt, nor for a slot that is free as it comes to wait for one.
+// Guards I05.
+func TestALimitedRunIsTakenInTime(t *testing.T) {
+	one := saga.Limit{Name: "one", Slots: 1}
+	timed := append(oneStep(), saga.From(first).On(evTimeout).To(timedOut))
+
+	t.Run("its backoff over, its timer yet to come", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var tries []time.Duration
+			start := time.Now()
+			d := saga.Define[text]("s", timed...).Do(first, func(_ context.Context, r *run) error {
+				if tries = append(tries, time.Since(start)); r.Attempt() < 3 {
+					return errors.New("refused")
+				}
+				return r.Fire(evNext)
+			}, saga.Under(one), saga.Backoff(time.Second, time.Second)).After(first, time.Hour, evTimeout)
+			e := rarely(t, proctest.New(t, "a").Node("a"), saga.Memory(), d)
+			begin(t, d, e, "1")
+			wait(t, d, e, "1")
+			if !slices.Equal(tries, []time.Duration{0, time.Second, 2 * time.Second}) {
+				t.Fatalf("tried after %v", tries)
+			}
+		})
+	})
+
+	t.Run("its step come under a limit, its backoff over", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c, store := proctest.New(t, "a", "b"), saga.Memory()
+			was := saga.Define[text]("s", oneStep()...).
+				Do(first, func(context.Context, *run) error { return errors.New("refused") }, saga.Backoff(time.Hour, time.Hour))
+			begin(t, was, rarely(t, c.Node("a"), store, was), "1")
+			synctest.Wait()
+			c.Stop("a")
+			time.Sleep(2 * time.Hour)
+			var m meter
+			is := saga.Define[text]("s", oneStep()...).Version(1).Do(first, m.effect(0), saga.Under(one))
+			start := time.Now()
+			wait(t, is, rarely(t, c.Node("b"), store, is), "1")
+			if m.at[0] != start {
+				t.Fatalf("tried after %v", m.at[0].Sub(start))
+			}
+		})
+	})
+
+	t.Run("a slot freed while it has a signal, by a clock ahead", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			release := make(chan struct{})
+			holder := saga.Define[text]("holder", oneStep()...).Do(first, func(_ context.Context, r *run) error {
+				<-release
+				return r.Fire(evNext)
+			}, saga.Under(one))
+			var tries []time.Time
+			d := saga.Define[text]("s", append(twoSteps(), saga.From(first).On(evTimeout).To(timedOut))...).
+				Do(first, func(_ context.Context, r *run) error {
+					if tries = append(tries, time.Now()); r.Attempt() == 1 {
+						return errors.New("refused")
+					}
+					return r.Fire(evNext)
+				}, saga.Under(one), saga.Backoff(time.Second, time.Second)).
+				After(first, time.Hour, evTimeout).AcceptSignal(evGo)
+			store := &meddler{Store: &early{Store: saga.Memory(), by: 500 * time.Millisecond}, saga: "s"}
+			e := rarely(t, proctest.New(t, "a").Node("a"), store, d, holder)
+			begin(t, d, e, "1")
+			time.Sleep(100 * time.Millisecond)
+			begin(t, holder, e, "1")
+			time.Sleep(10 * time.Second) // it waits for the slot, its backoff over
+			freed := func() {
+				close(release)
+				time.Sleep(10 * time.Millisecond) // the slot is free, and the run its engine's
+			}
+			store.meddle.Store(&freed)
+			start := time.Now()
+			if err := d.Notify(t.Context(), e, "1", evGo); err != nil { // first takes no go
+				t.Fatal(err)
+			}
+			wait(t, d, e, "1")
+			if len(tries) != 2 || tries[1].Sub(start) > 100*time.Millisecond {
+				t.Fatalf("signalled at %v, tried at %v", start, tries)
+			}
+		})
 	})
 }
 

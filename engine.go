@@ -417,7 +417,7 @@ func (d *Definition[S, D]) work(ctx context.Context, e *Engine, p *proc.Process[
 	// go, and one it comes to wait for may be: the engine asks who is next.
 	ask := r.Limit != ""
 	// Its timer has come by the store's clock, and not yet by this one: the
-	// store would give it again at once.
+	// store would give it again at once. With a signal, it was given for that.
 	early := !r.unseen() && r.Wake.After(time.Now())
 	defer func() {
 		if ask {

@@ -254,7 +254,7 @@ bug olderKeepsItsRuns - $memory 's/\t\tr\.SagaVersion = max\(r\.SagaVersion, ver
 bug olderBegins - $memory 's/\tkept\.SagaVersion = max\(kept\.SagaVersion, m\.taken\[r\.Saga\]\.floor\)\n//'
 # A newer version takes the saga, though its limits are the same; or does not,
 # though they are others.
-bug sameLimitsTaken - $memory 's/ok \&\& version == at\.version\+1 \&\& maps\.Equal\(states, at\.states\)/ok \&\& version == at.version \&\& maps.Equal(states, at.states)/'
+bug sameLimitsTaken - $memory 's/version == at\.version\+1 \&\& maps\.Equal/version == at.version \&\& maps.Equal/'
 bug otherLimitsKept - $memory 's/version == at\.version\+1 \&\& maps\.Equal\(states, at\.states\)/version == at.version+1/; s/\t"maps"\n/\t"maps"\n/'
 # Nor does such a program learn that its runs are left to others.
 bug olderNotTold - $define 's/kept\.SagaVersion > d\.version/kept.SagaVersion < d.version/'

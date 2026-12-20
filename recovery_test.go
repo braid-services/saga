@@ -824,6 +824,26 @@ func TestAnEngineClaimsWhenARunIsDue(t *testing.T) {
 			}
 		})
 	})
+	t.Run("at a timer", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			d := saga.Define[text]("timer", append(oneStep(), saga.From(first).On(evTimeout).To(timedOut))...).
+				After(first, 500*time.Millisecond, evTimeout)
+			store := &claimLog{Store: saga.Memory()}
+			e, err := saga.Start(proctest.New(t, "a").Node("a"), saga.Config{Store: store, Poll: time.Minute}, d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(time.Second) // past the engine's first claim
+			began := time.Now()
+			begin(t, d, e, "1")
+			if s := wait(t, d, e, "1"); s.State != timedOut {
+				t.Fatalf("%+v", s)
+			}
+			if at := store.since(began); len(at) < 2 || at[0] != 0 || at[1] != 500*time.Millisecond {
+				t.Fatalf("claims at %v", at)
+			}
+		})
+	})
 	t.Run("when full", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			d := saga.Define[text]("full", twoSteps()...).

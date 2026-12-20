@@ -134,7 +134,7 @@ func (m *memory) raise(saga string, version uint64, states map[string]string, no
 	if ok && version <= at.version {
 		return
 	}
-	if ok && version == at.version+1 && maps.Equal(states, at.states) {
+	if version == at.version+1 && maps.Equal(states, at.states) {
 		at.version = version
 		m.taken[saga] = at
 		return

@@ -147,11 +147,12 @@ work ends while it is full; never sooner. So once nothing is due, every run is
   the tick
 - **Builds on:** proc's I21 (a monitor fires once, when it is due)
 - **Guards:** FuzzEngines, TestAClusterSharingAStore,
-  TestALimitThatChanged, TestASignalAsTheRunIsLetGo,
-  TestASignalDoesNotCutABackoffShort, TestATimerByAClockAhead,
-  TestAnEngineClaimsWhenARunIsDue, TestAResumedRunIsClaimedAtOnce,
-  TestDataThatDoesNotEncode, TestInternalTransitions, TestMemoryStore,
-  TestSignals, TestTimers, TestVersions
+  TestALimitThatChanged, TestALimitedRunIsTakenInTime,
+  TestASignalAsTheRunIsLetGo, TestASignalDoesNotCutABackoffShort,
+  TestATimerByAClockAhead, TestAnEngineClaimsWhenARunIsDue,
+  TestAResumedRunIsClaimedAtOnce, TestDataThatDoesNotEncode,
+  TestInternalTransitions, TestMemoryStore, TestSignals, TestTimers,
+  TestVersions
 - **FuzzEngines:** Settled
 - **Broken on purpose:** `letGoUnseen`, a run with an unseen signal not
   due: TestAClusterSharingAStore, TestASignalAsTheRunIsLetGo,
@@ -309,8 +310,8 @@ was interrupted, or failed.
   is, and `Definition.work` clears only as the run waits; `Store.Save`, which
   leaves `Priority` as it was begun with
 - **Builds on:** nothing of proc
-- **Guards:** FuzzEngines, TestARunKeepsItsPlace, TestMemoryStore,
-  TestPriority, TestThousandsWaitForASlot
+- **Guards:** FuzzEngines, TestARunKeepsItsPlace, TestAWaitGivesUpAPlace,
+  TestMemoryStore, TestPriority, TestThousandsWaitForASlot
 - **FuzzEngines:** Order, Place
 - **Broken on purpose:** `priorityIgnored`, a claim by place alone:
   TestMemoryStore, TestPriority, TestThousandsWaitForASlot; FuzzEngines
