@@ -1,16 +1,16 @@
 # Mutants of the package that scripts/mutate.sh reports as living and that
-# are equivalent: nothing observable changes, or only which of the errors
-# the package's contract allows comes back. One a line, "key  why it is
+# are equivalent: nothing observable changes, or only which of the errors the
+# package's contract allows comes back. One a line, "key  why it is
 # equivalent", the key as the script prints it: the first 16 hex digits of
 # the SHA-1 of the file's name, the lines the mutant changes with two lines
-# around them, and the lines that replace them, with no line numbers. A
-# mutant whose hash an earlier one in the same file has, in line order,
-# gets "-n" appended, n counting from 2. An edit to those lines makes a new
-# key, and the survivor is judged again. The script never removes a defer
-# or go statement, a :=, a send or a return, or a statement directly in a
-# select case, but it empties a whole branch, those included. gremlins'
-# equivalent mutants are marked on their line instead: //nomutant:<type>
-# <reason>.
+# around them, and the lines that replace them, before the script repairs
+# any, with no line numbers. A mutant whose hash an earlier one in the same
+# file has, in line order, gets "-n" appended, n counting from 2. An edit to
+# those lines makes a new key, and the survivor is judged again. The script
+# never removes a defer or go statement, a :=, a send or a return, or a
+# statement directly in a select case, but it empties a whole branch, those
+# included. gremlins' equivalent mutants are marked on their line instead:
+# //nomutant:<type> <reason>.
 
 
 # A definition that recorded an error is refused by Start, so what Do,
@@ -39,3 +39,10 @@ f8f8fcc190c4a29d  engine.go work: the work ends unreleased only when told to exi
 # Limits.
 15fd7b4d0855f665  engine.go work: a run with a slot is saved before its effect only if its timer, come by this clock and not yet by the store's, is taken by an internal transition: the slot it gives back later is then found by a Poll
 e0e25884ef18ffb3  memory.go Claim: with N runs taken, each of the rest is passed over likewise
+
+# What a map lacks has no payload type, and an event always has one.
+7ea5c30a82e1045b  define.go signal: an event the saga does not accept: its payload, nil, is not the event's
+eb75373ce09b9c51  machine.go takes: an event no transition takes: likewise
+
+# An error only logged.
+a5b6344330f34d70  engine.go takeSignal: undeliverable prints as the error it wraps, and nothing asks for its type
