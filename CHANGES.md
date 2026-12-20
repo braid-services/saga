@@ -23,6 +23,11 @@ takes a step more: see [postgres/README.md](postgres/README.md#going-back) or
 [sqlite/README.md](sqlite/README.md#going-back). A program on v0.6.0 takes the
 runs of other sagas in its own order, whatever their priorities.
 
+Requires [proc v0.7.0](https://github.com/braid-services/proc/releases/tag/v0.7.0).
+Its wire is compatible with v0.6.0, but `Receive` and `ReceiveTimeout` now
+report a process's exit before its queued mail: see its notes for what the
+application's own processes may have to change. Engines need nothing.
+
 ### Breaking
 
 - **The order of claims.** Of the runs that are due, an engine takes the one
